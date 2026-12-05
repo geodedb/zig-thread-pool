@@ -279,7 +279,7 @@ zig-test-windows-stress-0.16.0:
   # `docker buildx imagetools inspect ubuntu:24.04` (or
   # `skopeo inspect --format '{{.Digest}}' docker://docker.io/library/ubuntu:24.04`)
   # and update both the digest and this date.
-  image: "ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db"
+  image: "ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd"
   interruptible: true
   before_script:
     - apt-get -o Acquire::Retries=5 update -qq && { apt-get -o Acquire::Retries=5 install -y --no-install-recommends curl ca-certificates xz-utils git build-essential python3 || { apt-get -o Acquire::Retries=5 update -qq && apt-get -o Acquire::Retries=5 install -y --no-install-recommends --fix-missing curl ca-certificates xz-utils git build-essential python3; }; }
