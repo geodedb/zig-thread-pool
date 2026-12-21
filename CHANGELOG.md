@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.12] - 2026-11-15
+
+### Fixed
+
+- `ThreadPool.init` leaked the storage it had already allocated when a
+  later allocation in `Core.allocateStorage` failed (SONNY-6593): the
+  workers, local queues, descriptors, free-index list and inject rings
+  were `try` expressions in one struct literal with no `errdefer`, and
+  `Core.init` installs its `deinitOwned` cleanup only after
+  `allocateStorage` returns. Each allocation is now freed if a later one
+  fails. Regression: `tests/integration/allocate_storage_failure.zig`
+  (`zig build test-integration`), an allocation-failure sweep over every
+  allocation init makes, for the default lane and a blocking lane.
+- `make cross-check` (and so `make ci`) called `zig build cross-check`, a
+  step `build.zig` no longer has; it now builds the targets the CI
+  cross-check job builds (`x86_64-linux`, `aarch64-macos`,
+  `x86_64-windows-gnu`; override with `CROSS_TARGETS`).
+
 ## [0.2.11] - 2026-11-13
 
 ### Fixed
@@ -140,7 +158,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Versions 0.2.2 through 0.2.7 are not documented as entries in this file;
 see the project's git history and tags for those releases.
 
-[Unreleased]: https://gitlab.com/devnw/zig/thread_pool/-/compare/v0.2.11...HEAD
+[Unreleased]: https://gitlab.com/devnw/zig/thread_pool/-/compare/v0.2.12...HEAD
+[0.2.12]: https://gitlab.com/devnw/zig/thread_pool/-/compare/v0.2.11...v0.2.12
 [0.2.11]: https://gitlab.com/devnw/zig/thread_pool/-/compare/v0.2.10...v0.2.11
 [0.2.10]: https://gitlab.com/devnw/zig/thread_pool/-/compare/v0.2.9...v0.2.10
 [0.2.8]: https://gitlab.com/devnw/zig/thread_pool/-/compare/v0.2.7...v0.2.8
