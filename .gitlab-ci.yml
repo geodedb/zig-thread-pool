@@ -20,61 +20,46 @@
 # runners still pass. Trigger cross-OS runs by setting RUN_CROSS_OS=true
 # or by scheduling / merging to the default branch.
 
-# Cancel in-flight pipelines on new commits for everything except
-# release-producing runs (tag pipelines and default-branch pipelines,
-# which feed `release-semantic`). All jobs default to interruptible so
-# the auto-cancel actually kicks in; opt out per-job when needed.
-workflow:
-  auto_cancel:
-    on_new_commit: interruptible
-  rules:
-    - if: '$CI_COMMIT_TAG'
-      auto_cancel:
-        on_new_commit: none
-    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
-    # SRE-194: validation pipelines fail fast on the first blocking job failure;
-    # these rules admit only what the next rule already admits.
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      auto_cancel:
-        on_job_failure: all
-    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
-      auto_cancel:
-        on_job_failure: all
-    - when: always
 
 default:
   interruptible: true
   tags:
     - company
     - linux
-    - x86
+    - amd64
 
 include:
-  - component: gitlab.com/devnw/ci-catalog/security-gitleaks@v1.63.1
+  - component: gitlab.devnw.com/platform/ci-catalog/mr-policy@v1.64.2
     inputs:
-      tags: ["company", "linux", "x86"]
-  - component: gitlab.com/devnw/ci-catalog/sbom-generate@v1.63.1
+      image: registry.devnw.com/platform/ci-catalog/signing@sha256:405efbbaeddf74d176b399ac470d574eb92e548b2d5481f0897c50c559df798c
+  - project: platform/ci-catalog
+    file: /workflow.yml
+    ref: v1.64.2
+  - component: gitlab.devnw.com/platform/ci-catalog/security-gitleaks@v1.63.1
     inputs:
-      tags: ["company", "linux", "x86"]
-  - component: gitlab.com/devnw/ci-catalog/sbom-scan@v1.63.1
+      tags: ["company", "linux", amd64]
+  - component: gitlab.devnw.com/platform/ci-catalog/sbom-generate@v1.63.1
     inputs:
-      tags: ["company", "linux", "x86"]
-  - component: gitlab.com/devnw/ci-catalog/release-semantic@v1.63.1
+      tags: ["company", "linux", amd64]
+  - component: gitlab.devnw.com/platform/ci-catalog/sbom-scan@v1.63.1
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
+  - component: gitlab.devnw.com/platform/ci-catalog/release-semantic@v1.63.1
+    inputs:
+      tags: ["company", "linux", amd64]
       release_auth: job_token
 
   # Zig formatting (Linux).
-  - component: gitlab.com/devnw/ci-catalog/zig-format@v1.63.1
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-format@v1.63.1
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
       zig_version: "0.16.0"
       paths: "src/ tests/ benchmarks/ examples/"
 
   # Zig build (Linux): static lib + check-compile.
-  - component: gitlab.com/devnw/ci-catalog/zig-build@v1.63.1
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-build@v1.63.1
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
       stage: build
       zig_version: "0.16.0"
       build_options: "build check"
@@ -83,65 +68,65 @@ include:
   # Explicit tags override the catalog's `tags: []` default which would
   # otherwise emit an untagged job that matches any runner (including the
   # company Windows runners — bash-on-PowerShell == fail).
-  - component: gitlab.com/devnw/ci-catalog/zig-test@v1.63.1
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test@v1.63.1
     inputs:
       zig_version: "0.16.0"
       job_suffix: "-unit-debug"
       test_step: "test"
       optimize: "Debug"
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
   # Single-pool comptime gate (QR-002): unit suite only with
   # -Dsingle-pool=true so the F-001 identity-check elision keeps
   # compiling and passing. Integration tests are deliberately NOT
   # wired here — two_pool_cross_submit requires multiple pools and
   # must never run under -Dsingle-pool=true.
-  - component: gitlab.com/devnw/ci-catalog/zig-test@v1.63.1
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test@v1.63.1
     inputs:
       zig_version: "0.16.0"
       job_suffix: "-unit-single-pool"
       test_step: "test"
       test_options: "--summary all -Dsingle-pool=true"
       optimize: "Debug"
-      tags: ["company", "linux", "x86"]
-  - component: gitlab.com/devnw/ci-catalog/zig-test@v1.63.1
+      tags: ["company", "linux", amd64]
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test@v1.63.1
     inputs:
       zig_version: "0.16.0"
       job_suffix: "-unit-releasesafe"
       test_step: "test"
       optimize: "ReleaseSafe"
-      tags: ["company", "linux", "x86"]
-  - component: gitlab.com/devnw/ci-catalog/zig-test@v1.63.1
+      tags: ["company", "linux", amd64]
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test@v1.63.1
     inputs:
       zig_version: "0.16.0"
       job_suffix: "-unit-releasefast"
       test_step: "test"
       optimize: "ReleaseFast"
-      tags: ["company", "linux", "x86"]
-  - component: gitlab.com/devnw/ci-catalog/zig-test@v1.63.1
+      tags: ["company", "linux", amd64]
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test@v1.63.1
     inputs:
       zig_version: "0.16.0"
       job_suffix: "-unit-releasesmall"
       test_step: "test"
       optimize: "ReleaseSmall"
-      tags: ["company", "linux", "x86"]
-  - component: gitlab.com/devnw/ci-catalog/zig-test@v1.63.1
+      tags: ["company", "linux", amd64]
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test@v1.63.1
     inputs:
       zig_version: "0.16.0"
       job_suffix: "-integration"
       test_step: "test-integration"
-      tags: ["company", "linux", "x86"]
-  - component: gitlab.com/devnw/ci-catalog/zig-test@v1.63.1
+      tags: ["company", "linux", amd64]
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test@v1.63.1
     inputs:
       zig_version: "0.16.0"
       job_suffix: "-stress"
       test_step: "test-stress"
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
 
   # Fuzz sweep (advisory). fuzz_duration is the in-shell SIGINT
   # budget; timeout: is GitLab's job cap.
-  - component: gitlab.com/devnw/ci-catalog/zig-fuzz@v1.63.1
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-fuzz@v1.63.1
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
       zig_version: "0.16.0"
       test_step: "test"
       test_options: "--fuzz"
@@ -151,27 +136,27 @@ include:
       allow_failure: true
 
   # Zig build + tests on macOS (gated).
-  - component: gitlab.com/devnw/ci-catalog/zig-build-macos@v1.63.1
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-build-macos@v1.63.1
     inputs:
-      tags: [dedicated, macos, arm]
+      tags: [container-build, linux, amd64]
       zig_version: "0.16.0"
       build_step: "build"
       build_options: "check"
-  - component: gitlab.com/devnw/ci-catalog/zig-test-macos@v1.63.1
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test-macos@v1.63.1
     inputs:
-      tags: [dedicated, macos, arm]
+      tags: [container-build, linux, amd64]
       zig_version: "0.16.0"
       job_suffix: "-unit"
       test_step: "test"
-  - component: gitlab.com/devnw/ci-catalog/zig-test-macos@v1.63.1
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test-macos@v1.63.1
     inputs:
-      tags: [dedicated, macos, arm]
+      tags: [container-build, linux, amd64]
       zig_version: "0.16.0"
       job_suffix: "-integration"
       test_step: "test-integration"
-  - component: gitlab.com/devnw/ci-catalog/zig-test-macos@v1.63.1
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test-macos@v1.63.1
     inputs:
-      tags: [dedicated, macos, arm]
+      tags: [container-build, linux, amd64]
       zig_version: "0.16.0"
       job_suffix: "-stress"
       test_step: "test-stress"
@@ -179,33 +164,33 @@ include:
   # Zig build + tests on Windows (gated). tags override routes these to
   # the self-hosted company Windows runner group; remove the override
   # once ci-catalog >v1.22.0 lands and bakes the new default in.
-  - component: gitlab.com/devnw/ci-catalog/zig-build-windows@v1.63.1
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-build-windows@v1.63.1
     inputs:
       zig_version: "0.16.0"
       build_step: "build"
       build_options: "check"
       tags: ["company", "windows"]
-  - component: gitlab.com/devnw/ci-catalog/zig-test-windows@v1.63.1
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test-windows@v1.63.1
     inputs:
       zig_version: "0.16.0"
       job_suffix: "-unit"
       test_step: "test"
       tags: ["company", "windows"]
-  - component: gitlab.com/devnw/ci-catalog/zig-test-windows@v1.63.1
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test-windows@v1.63.1
     inputs:
       zig_version: "0.16.0"
       job_suffix: "-integration"
       test_step: "test-integration"
       tags: ["company", "windows"]
-  - component: gitlab.com/devnw/ci-catalog/zig-test-windows@v1.63.1
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-test-windows@v1.63.1
     inputs:
       zig_version: "0.16.0"
       job_suffix: "-stress"
       test_step: "test-stress"
       tags: ["company", "windows"]
-  - component: gitlab.com/devnw/ci-catalog/zig-version-tag-check@v1.63.1
+  - component: gitlab.devnw.com/platform/ci-catalog/zig-version-tag-check@v1.63.1
     inputs:
-      tags: ["company", "linux", "x86"]
+      tags: ["company", "linux", amd64]
 
 variables:
   ZIG_VERSION: "0.16.0"
@@ -403,7 +388,7 @@ tsan-fuzz:
 hook-env-regression:
   stage: lint
   image: python:3.15-slim-bookworm
-  tags: [company, linux, x86]
+  tags: [company, linux, amd64]
   before_script:
     - apt-get -o Acquire::Retries=5 update -qq && { apt-get -o Acquire::Retries=5 install -y --no-install-recommends git || { apt-get -o Acquire::Retries=5 update -qq && apt-get -o Acquire::Retries=5 install -y --no-install-recommends --fix-missing git; }; }
   script:
