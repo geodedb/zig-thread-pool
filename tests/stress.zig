@@ -714,3 +714,59 @@ test "phase g2: aggressive spin flood - no lost wakeups" {
 
     try std.testing.expectEqual(total, counter.value.load(.acquire));
 }
+
+// Hook-free companion of tests/integration/shutdown_submit_race.zig.
+test "ENG-8279: submits racing a shutdown lose no task" {
+    const Submitter = struct {
+        pool: *thread_pool.ThreadPool,
+        counter: *common.Counter,
+        wg: *thread_pool.WaitGroup,
+        ready: *std.atomic.Value(u32),
+
+        fn run(self: @This(), batched: bool) void {
+            const tasks: [8]thread_pool.BatchTask = @splat(.{ .task_fn = common.counterTask, .ctx = @ptrCast(self.counter) });
+            const options: thread_pool.SubmitOptions = .{ .wait_group = self.wg, .backpressure = .return_error };
+            _ = self.ready.fetchAdd(1, .release);
+            while (true) {
+                if (batched) {
+                    _ = self.pool.submitBatch(&tasks, options) catch |err| if (err == error.ShutdownInProgress) return;
+                } else {
+                    _ = self.pool.submit(common.counterTask, @ptrCast(self.counter), options) catch |err|
+                        if (err == error.ShutdownInProgress) return;
+                }
+            }
+        }
+    };
+    // Up to this many rounds; a loaded machine does fewer.
+    const rounds = 2_000;
+    const deadline = thread_pool.clock.nanoTimestamp() + 30 * std.time.ns_per_s;
+    var lost: usize = 0;
+    for (0..rounds) |round| {
+        if (thread_pool.clock.nanoTimestamp() >= deadline) break;
+        var config = common.defaultConfig(common.default_scheduler_variant);
+        if (config.scheduler_variant == .lane_extension) {
+            config.allow_blocking_lane = true;
+            config.blocking_workers = 1;
+        }
+        var pool = try thread_pool.ThreadPool.init(std.testing.allocator, config);
+        defer pool.deinit();
+        var counter: common.Counter = .{};
+        var wg: thread_pool.WaitGroup = .{};
+        var ready: std.atomic.Value(u32) = .init(0);
+        const submitter: Submitter = .{ .pool = &pool, .counter = &counter, .wg = &wg, .ready = &ready };
+        var threads: [4]std.Thread = undefined;
+        for (&threads, 0..) |*thread, i| thread.* = try std.Thread.spawn(.{}, Submitter.run, .{ submitter, i % 2 == 0 });
+        while (ready.load(.acquire) < threads.len) std.atomic.spinLoopHint();
+        for (0..round % 64) |_| std.atomic.spinLoopHint();
+        // Without a limit: the submits must not keep the shutdown waiting.
+        try pool.shutdown(if (round % 4 < 2) .drain else .cancel_pending, null);
+        for (threads) |thread| thread.join();
+        const stats = pool.statsSnapshot();
+        const accounted = counter.value.load(.acquire) + wg.cancelledCount();
+        if (wg.pendingCount() != 0 or
+            stats.submitted != stats.completed + stats.cancelled or
+            stats.submitted != accounted) lost += 1;
+    }
+    // Counted instead of failing at once, to show how often it happens.
+    try std.testing.expectEqual(@as(usize, 0), lost);
+}

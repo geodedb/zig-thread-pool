@@ -10,8 +10,11 @@
 
 const std = @import("std");
 const thread_pool = @import("thread_pool");
+const common = @import("../common.zig");
 
 test "F-001: worker of pool A submitting into pool B does not OOB" {
+    // Only the local and submitter queues are indexed by the TLS slot.
+    try common.skipIfSchedulerVariantIncompatible(.work_stealing);
     const gpa = std.testing.allocator;
 
     // Pool A: work_stealing so that workers set tls_worker_index. Use 16
@@ -115,6 +118,8 @@ test "F-001: worker of pool A submitting into pool B does not OOB" {
 }
 
 test "F-001: registered submitter of pool A submitting into pool B does not OOB" {
+    // Only the local and submitter queues are indexed by the TLS slot.
+    try common.skipIfSchedulerVariantIncompatible(.work_stealing);
     const gpa = std.testing.allocator;
 
     // Similar scenario but exercises tls_submitter_index: register a

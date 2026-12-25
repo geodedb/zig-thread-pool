@@ -201,7 +201,9 @@ wake scans) across the entire batch. On flood workloads this yields ~2x
 throughput over individual `submit` calls.
 
 If the pool hits capacity mid-batch with `.return_error`, it returns a partial
-`SubmitBatchResult` reflecting how many were enqueued.
+`SubmitBatchResult` reflecting how many were enqueued. A `shutdown` that
+arrives mid-batch has the same effect under any policy. The remaining tasks
+never run and are not in the wait group, so always check `result.submitted`.
 
 ## Waiting for Completion
 
@@ -218,6 +220,19 @@ wg.wait();  // blocks until all 100 tasks complete
 Pass `&wg` to every submission in the group. The pool increments the group
 counter on submit and decrements it on task completion. `wg.wait()` blocks
 until the counter reaches zero.
+
+A task that is cancelled before it starts, by `shutdown(.cancel_pending)` or
+its `CancellationToken`, also leaves the group, although it never ran. If
+either can happen, check before reading what the tasks were to write:
+
+```zig
+wg.wait();
+if (wg.cancelledCount() != 0) return error.Canceled; // some results are unwritten
+```
+
+`pool.waitGroup()` asserts that the pool is running. A library that uses a
+pool its user may shut down should write `var wg: tp.WaitGroup = .{};`
+instead and handle `error.ShutdownInProgress` from the submit.
 
 ### Waitable handles (single task)
 
@@ -504,8 +519,9 @@ defer pool.deinit();
 ```
 
 `deinit` performs a drain shutdown bounded by `deinit_timeout_ns` (default
-30s), then force-joins all worker threads. After this call the pool is
-unusable.
+30s). If tasks still run then, it logs a warning and waits for them without
+a limit, because it must not free memory they use. After this call the pool
+is unusable.
 
 ### Explicit shutdown
 
@@ -522,8 +538,27 @@ pool.shutdown(.drain, 5_000_000_000) catch |err| {
     }
 };
 
-// Cancel pending: cancel queued tasks, wait for active ones
+// Cancel pending: cancel queued tasks, wait for active ones. Cancelled tasks
+// never run but still complete their wait group (see WaitGroup.cancelledCount)
 try pool.shutdown(.cancel_pending, null);
+```
+
+After `error.Timeout` the pool goes on shutting down: submits are refused, and
+the workers go on with what is queued. `shutdown` may be called again, also
+from several threads at once:
+
+- Every call waits with its own `timeout_ns`, and returns without an error
+  only when the threads of the pool have ended.
+- A `.cancel_pending` call cancels what is queued at that time, whatever the
+  mode of the other calls. A `.drain` call takes no cancellation back.
+- `deinit` after a timeout waits up to `deinit_timeout_ns` before it warns.
+  No `shutdown` may still be running in another thread by then.
+
+```zig
+// Give the queued work 5 s, then give up on what has not started
+pool.shutdown(.drain, 5_000_000_000) catch {
+    pool.shutdown(.cancel_pending, 1_000_000_000) catch {};
+};
 ```
 
 ## Production Checklist

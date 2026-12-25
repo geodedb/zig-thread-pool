@@ -100,7 +100,11 @@ pub const ShutdownMode = enum {
     /// Reject new submissions; let queued and running work finish.
     drain,
     /// Reject new submissions; cancel queued tasks; let running
-    /// tasks finish.
+    /// tasks finish.  Cancelled tasks never run but still complete
+    /// their wait group; see `WaitGroup.cancelledCount`.  A task whose
+    /// submit overlaps the shutdown may be queued after the sweep; if
+    /// that submit succeeds, the task runs.  Also cancels what an earlier
+    /// `drain` that timed out has left in the queues.
     cancel_pending,
 };
 
@@ -245,6 +249,7 @@ pub const Config = struct {
     /// Max tasks a worker pulls from the inject queue per refill.  0 is
     /// normalised to 1.  Larger values amortise the inject-queue head
     /// CAS across more tasks but risk one worker monopolising a burst.
+    /// `normalized()` limits it to `local_queue_capacity + 1`.
     inject_batch_size: usize = 32,
     /// A submit scans for a parked worker to wake once per this many
     /// submits, and in between only when a worker is parked and no worker
@@ -320,10 +325,11 @@ pub const Config = struct {
     /// need to reproduce the polless-spin handshake (see
     /// tests/stress.zig:516, :75, :290) but not for normal workloads.
     spin_before_park_iters: usize = 0,
-    /// Hard cap on time `ThreadPool.deinit` waits for running tasks to
-    /// finish before force-joining workers.  Defaults to 30 seconds —
+    /// Time `ThreadPool.deinit` waits for running tasks to finish before
+    /// it logs a warning.  It then keeps waiting without a limit: it must
+    /// not free memory that a running task uses.  Defaults to 30 seconds —
     /// long enough to absorb a drain pass on realistic workloads,
-    /// short enough to catch a hung task in CI.
+    /// short enough to report a hung task in CI.
     deinit_timeout_ns: u64 = 30_000_000_000,
     /// Scheduler topology.  See `SchedulerVariant` for the trade-offs.
     scheduler_variant: SchedulerVariant = default_scheduler_variant,
@@ -410,7 +416,8 @@ pub const Config = struct {
     /// attempt. With `queue_kind = .ring`, true batch-steal via stealHalf is
     /// used and values > 1 are correct. With `queue_kind = .chase_lev`,
     /// only single-item steal is correct and the runtime forces this to 1
-    /// via `normalized()`.
+    /// via `normalized()`, which also limits it to
+    /// `local_queue_capacity + 1`.
     steal_batch_size: usize = 8,
     /// Maximum number of registered-submitter slots.  0 disables the
     /// `registerSubmitter` / `releaseSubmitter` API (callers submit via
@@ -448,7 +455,11 @@ pub const Config = struct {
         if (cfg.blocking_queue_capacity != 0) {
             cfg.blocking_queue_capacity = std.math.ceilPowerOfTwo(usize, cfg.blocking_queue_capacity) catch cfg.blocking_queue_capacity;
         }
-        cfg.steal_batch_size = std.math.clamp(cfg.steal_batch_size, 1, 32);
+        // A worker runs the first task of a batch and keeps the rest in its
+        // local queue (`Core.keepRest`), so the rest has to fit.
+        const max_batch = cfg.local_queue_capacity +| 1;
+        cfg.inject_batch_size = @min(cfg.inject_batch_size, max_batch);
+        cfg.steal_batch_size = std.math.clamp(cfg.steal_batch_size, 1, @min(32, max_batch));
         if (cfg.queue_kind == .chase_lev) cfg.steal_batch_size = 1;
         if (cfg.wake_coalesce_batch > 1024) cfg.wake_coalesce_batch = 1024;
         if (cfg.submitter_queue_capacity == 0 and cfg.max_submitter_queues > 0) {
@@ -615,6 +626,13 @@ pub const CancellationToken = struct {
 /// not call `done()` themselves for submitted tasks — it would
 /// produce an underflow.
 ///
+/// # Cancelled tasks count as done (ENG-8279)
+/// `wait()` returning means that no task of the group is outstanding, not
+/// that every task ran. A task cancelled by `shutdown(.cancel_pending)` or
+/// by its `CancellationToken` before it started never ran, and whatever it
+/// was to write is unwritten. Check `cancelledCount()` after `wait()`
+/// before reading results.
+///
 /// # Panic contract (REV-001)
 /// If a task panics, `done()` is NOT called and `pending` stays
 /// incremented.  Zig panics abort the process; any caller using a
@@ -624,6 +642,8 @@ pub const WaitGroup = struct {
     pending: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     mutex: sync.Mutex = .{},
     cond: sync.Condition = .{},
+    /// Tasks of this group cancelled before they ran; see `cancelledCount`.
+    cancelled: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
     /// Increment the pending count by `delta`.  Must be called before
     /// the corresponding submissions so `done()` cannot race past
@@ -683,6 +703,23 @@ pub const WaitGroup = struct {
         }
     }
 
+    /// Number of tasks of this group that were cancelled before they ran,
+    /// since the group was created. Complete once `wait()` has returned: if
+    /// it is zero then, every task accepted into the group ran. It does not
+    /// cover tasks that were never accepted (`SubmitBatchResult.submitted`
+    /// less than the batch length), nor a running task that saw
+    /// `TaskContext.isCancelled()` and returned early.
+    pub fn cancelledCount(self: *const WaitGroup) u32 {
+        return self.cancelled.load(.acquire);
+    }
+
+    /// `done()` for a task that was cancelled before it ran. Called by the
+    /// pool; the count is visible to whoever sees the task leave `pending`.
+    pub fn doneCancelled(self: *WaitGroup) void {
+        _ = self.cancelled.fetchAdd(1, .monotonic);
+        self.done();
+    }
+
     /// Non-blocking observation of the pending count.
     pub fn pendingCount(self: *const WaitGroup) u32 {
         return self.pending.load(.acquire);
@@ -736,14 +773,13 @@ pub const WorkerStats = struct {
     local_queue_depth: u32 = 0,
     /// Peak local-queue depth observed since init.
     local_queue_peak: u32 = 0,
-    /// Cumulative park-loop entries.  Incremented once each time a worker
-    /// enters the park loop, including bails where the `timedWait` is
-    /// skipped because work arrived during the is_parked handshake.
+    /// How often this worker went to sleep because it had nothing to run.
+    /// An attempt that ends without sleeping, because work arrived
+    /// meanwhile, is not counted.
     parks: u64 = 0,
-    /// Cumulative park-loop exits.  Incremented once on every return from
-    /// the park loop, whether the worker was woken by a submitter signal,
-    /// by a shutdown broadcast, or by the `idle_park_after_ns` timeout
-    /// firing with no signal received.
+    /// How often this worker woke from such a sleep, whether by a submitter
+    /// signal, by a shutdown broadcast, or because the time to sleep
+    /// (at most `idle_park_after_ns`) was over.
     wakeups: u64 = 0,
     /// Successful steals from peer local queues or the inject queue.
     steals: u64 = 0,
@@ -1044,6 +1080,16 @@ test "Config normalized rounds local_queue_capacity to power of two" {
 
     const cfg3 = (Config{ .local_queue_capacity = 1 }).normalized();
     try std.testing.expectEqual(@as(usize, 1), cfg3.local_queue_capacity);
+}
+
+test "Config normalized limits batch sizes to what the local queue holds" {
+    const small = (Config{ .local_queue_capacity = 3, .inject_batch_size = 32, .steal_batch_size = 32 }).normalized();
+    try std.testing.expectEqual(@as(usize, 5), small.inject_batch_size);
+    try std.testing.expectEqual(@as(usize, 5), small.steal_batch_size);
+
+    const default = (Config{}).normalized();
+    try std.testing.expectEqual((Config{}).inject_batch_size, default.inject_batch_size);
+    try std.testing.expectEqual((Config{}).steal_batch_size, default.steal_batch_size);
 }
 
 test "Config normalized rounds queue_capacity to power of two" {

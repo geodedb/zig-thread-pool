@@ -19,6 +19,14 @@ pub const default_timestamp_mode: thread_pool.types.TimestampMode = blk: {
     };
 };
 
+/// The build-pinned scheduler variant, or `.work_stealing` when unpinned.
+pub const default_scheduler_variant: thread_pool.SchedulerVariant =
+    switch (thread_pool.build_options.scheduler_variant) {
+        .any, .work_stealing => .work_stealing,
+        .global_queue => .global_queue,
+        .lane_extension => .lane_extension,
+    };
+
 /// COMPTIME-ELISION: returns `true` iff the current build pinned the
 /// scheduler variant to something other than `variant`.  Tests that
 /// explicitly exercise one variant via `defaultConfig(variant)` should
@@ -34,6 +42,49 @@ pub fn skipIfSchedulerVariantIncompatible(variant: thread_pool.SchedulerVariant)
         .lane_extension => variant != .lane_extension,
     };
     if (incompatible) return error.SkipZigTest;
+}
+
+/// The scheduler variant for a test that is about something else than the
+/// scheduler: the build-pinned one, or `preferred` when unpinned. Skips the
+/// test if the pinned variant needs a blocking worker the test does not have.
+pub fn variantOr(preferred: thread_pool.SchedulerVariant, blocking_workers: u32) !thread_pool.SchedulerVariant {
+    if (thread_pool.build_options.scheduler_variant == .any) return preferred;
+    if (blocking_workers == 0) try skipIfBlockingWorkerRequired();
+    return default_scheduler_variant;
+}
+
+/// For tests whose pool has no blocking worker: a build pinned to
+/// `lane_extension` rejects such a config.
+pub fn skipIfBlockingWorkerRequired() !void {
+    if (default_scheduler_variant == .lane_extension) return error.SkipZigTest;
+}
+
+/// One worker for the default lane; a blocking worker comes on top in builds
+/// pinned to `lane_extension`, and helps that lane.
+pub fn oneWorkerConfig() thread_pool.Config {
+    var config = defaultConfig(default_scheduler_variant);
+    config.max_threads = 1;
+    if (config.scheduler_variant == .lane_extension) {
+        config.max_threads = 2;
+        config.allow_blocking_lane = true;
+        config.blocking_workers = 1;
+    }
+    config.min_threads = config.max_threads;
+    return config;
+}
+
+/// How long a test waits for something that has to happen. Only a failing
+/// test takes that long, so it is far above what a busy machine needs.
+pub const wait_limit_ns: u64 = 30 * std.time.ns_per_s;
+
+/// Polls until `done(context)`; fails with `error.Timeout` after
+/// `wait_limit_ns`.
+pub fn waitUntil(context: anytype, comptime done: fn (@TypeOf(context)) bool) !void {
+    const start_ns = thread_pool.clock.nanoTimestamp();
+    while (!done(context)) {
+        if (thread_pool.clock.nanoTimestamp() - start_ns > wait_limit_ns) return error.Timeout;
+        thread_pool.clock.sleep(50 * std.time.ns_per_us);
+    }
 }
 
 pub fn defaultConfig(variant: thread_pool.SchedulerVariant) thread_pool.Config {
@@ -80,6 +131,9 @@ pub fn sleepTask(raw_ctx: *anyopaque, runtime: *thread_pool.TaskContext) void {
     _ = ctx.counter.value.fetchAdd(1, .monotonic);
 }
 
+/// A task that keeps its worker busy until `release` is set. A test sets it
+/// in a `defer` right after the declaration: if the test fails first,
+/// `ThreadPool.deinit` would wait for the task for ever.
 pub const GateTaskContext = struct {
     counter: *Counter,
     started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -96,23 +150,35 @@ pub fn gateTask(raw_ctx: *anyopaque, runtime: *thread_pool.TaskContext) void {
     _ = ctx.counter.value.fetchAdd(1, .monotonic);
 }
 
+pub fn waitGateStarted(gate: *const GateTaskContext) !void {
+    try waitUntil(gate, struct {
+        fn started(g: *const GateTaskContext) bool {
+            return g.started.load(.acquire);
+        }
+    }.started);
+}
+
+/// Submit a gate task and wait until it occupies a worker.
+pub fn startGate(
+    pool: *thread_pool.ThreadPool,
+    gate: *GateTaskContext,
+    options: thread_pool.SubmitOptions,
+) !void {
+    _ = try pool.submit(gateTask, @ptrCast(gate), options);
+    try waitGateStarted(gate);
+}
+
 /// Waits until `wg` has no pending tasks by polling `pendingCount()`, and
 /// fails with `error.WaitGroupDeadline` after `timeout_ns`. Unlike
 /// `wg.wait()`, a task the pool loses fails the test fast instead of
 /// hanging it. The poll sleeps rather than spins so it never competes for
 /// CPU with the workers it waits on.
 ///
-/// `pendingCount()` is an atomic load that bypasses `WaitGroup.mutex`
-/// entirely (unlike `wg.wait()`, which takes the mutex and so cannot
-/// return before `done()` has released it). That means this function can
-/// observe `pending == 0` and return while a worker thread is still
-/// inside `WaitGroup.done()`, between its `pending` decrement and its
-/// `mutex.unlock()`. Callers therefore must not let `wg` go out of scope
-/// (or be reused for another round) until the pool itself is
-/// deinit-joined (`pool.deinit()`, which joins every worker thread) — at
-/// that point no worker can still be touching `wg`. This is true at every
-/// current call site.
-pub fn waitPendingZero(wg: *const thread_pool.WaitGroup, timeout_ns: i96) !void {
+/// It ends with `wg.wait()`: at `pendingCount() == 0` a worker can still be
+/// inside `WaitGroup.done()`, and only `wait` takes the mutex and so waits
+/// for it. After a success the caller may reuse the memory of `wg`; after
+/// an error only once the pool's workers are joined.
+pub fn waitPendingZero(wg: *thread_pool.WaitGroup, timeout_ns: i96) !void {
     const start_ns = thread_pool.clock.nanoTimestamp();
     while (wg.pendingCount() != 0) {
         if (thread_pool.clock.nanoTimestamp() - start_ns > timeout_ns) {
@@ -124,6 +190,7 @@ pub fn waitPendingZero(wg: *const thread_pool.WaitGroup, timeout_ns: i96) !void 
         }
         thread_pool.clock.sleep(50 * std.time.ns_per_us);
     }
+    wg.wait();
 }
 
 pub const RecursiveContext = struct {

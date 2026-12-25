@@ -193,8 +193,9 @@ sequenceDiagram
     participant S as Submitter
     participant C as counters.submitted + lane_counter
     participant P as Parked worker
-    S->>C: submitted.fetchAdd(1, .monotonic)
     S->>C: lane_counter.fetchAdd(1, .seq_cst)<br/>[park handshake]
+    S->>C: submitted.fetchAdd(1, .monotonic)
+    Note over S: push the task
     S->>C: parked_workers / waking_workers .load(.seq_cst)
     alt submitted % wake_coalesce_batch == 0 or (parked_workers > 0 and waking_workers == 0)
         S->>P: scanAndWake(lane)

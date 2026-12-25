@@ -236,7 +236,7 @@ tags it's 20/20.
 flowchart LR
     Start[shutdown mode, timeout] --> Flag[state := shutting_down]
     Flag --> M{mode?}
-    M -- drain --> Wait[Wait queued_tasks + active_tasks == 0]
+    M -- drain --> Wait[Wait until no task is queued, active or being submitted]
     M -- cancel_pending --> Cancel[cancelQueuedTasks]
     Cancel --> Wait
     Wait --> WD[watchdog_stop := true]
@@ -247,6 +247,9 @@ flowchart LR
     DrainSubs --> Verify[Assert task_desc_live == 0]
     Verify --> Free[Free owned allocations]
 ```
+
+Every `shutdown` call goes through this, also during or after another one.
+Only the first to find the pool empty joins the threads.
 
 ### `drain`
 
@@ -260,6 +263,8 @@ flowchart LR
 
 - Reject new submissions.
 - Cancel tasks still in queues (`state.cmpxchgStrong(.queued, .cancelled)`).
+- A task that another thread is submitting at that moment may miss the
+  sweep; it then runs like a task that was already running.
 - Running tasks continue to completion.
 - Join workers and release resources.
 

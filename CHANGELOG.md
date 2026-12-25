@@ -7,6 +7,81 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `WaitGroup.cancelledCount()`: the number of tasks in the group that were
+  cancelled before they ran, by `shutdown(.cancel_pending)` or a
+  `CancellationToken` (ENG-8279). Cancelled tasks have always completed
+  their wait group, so `wait()` returned the same way whether results were
+  written or not. The documentation of `WaitGroup`, `ThreadPool.wait`,
+  `ThreadPool.waitGroup` and `ShutdownMode` now says so.
+
+### Changed
+
+- `Stats.parks` and `Stats.wakeups` count only real waits (ENG-8279).
+  `parks` used to count attempts too: a worker that found a task counted but
+  not pushed yet raised it on every search, thousands of times in a row.
+- A worker that sees a queued task but finds none to take for 64 searches in
+  a row now waits for 50 to 800 us between searches instead of using a full
+  core (ENG-8279). This happens when a submitting thread loses its CPU right
+  before its push. The push can still wake the worker.
+
+### Fixed
+
+- A `shutdown` racing a `submit` or `submitBatch` on another thread could
+  strand accepted tasks: they neither ran nor were cancelled, and
+  `WaitGroup.wait` never returned (ENG-8279). Tasks were counted as queued
+  only after their push (for a batch, after all pushes), so `shutdown`
+  could find nothing queued and stop the workers; if the count arrived
+  while it still waited, `shutdown(.drain, null)` never returned either.
+  `submit` now counts its task before the push, and refuses with
+  `error.ShutdownInProgress` if the pool is shutting down by then.
+  `shutdown` waits for a `submitBatch` in progress.
+  Regression: `tests/integration/shutdown_submit_race.zig`
+  (`zig build test-integration`).
+- `ThreadPool.statsSnapshot` could panic with an integer overflow in Debug
+  and ReleaseSafe while a batch was pushed and a blocking-lane task was
+  queued: the default lane's counter is briefly below zero then
+  (ENG-8279).
+- `shutdown(.cancel_pending)` ran the queued tasks of registered submitters
+  instead of cancelling them (ENG-8279).
+- A worker could lose tasks when it took a batch larger than its local
+  queue: the rest went back to the inject queue, and if that had filled up
+  meanwhile the tasks were dropped. They never ran, and `WaitGroup.wait` and
+  `shutdown` waited for them (ENG-8279). It took a `local_queue_capacity`
+  smaller than `inject_batch_size` or `steal_batch_size`; both are now
+  limited to what the local queue holds.
+  Regression: `tests/integration/small_local_queue.zig`.
+- `shutdown` could exceed its `timeout_ns` by the running time of a task: a
+  task that a worker had just taken from its queue was briefly counted
+  neither as queued nor as active, so `shutdown` took the pool for empty and
+  joined the worker (ENG-8279).
+- After `shutdown` returned, `Stats.submitted` could be lower than
+  `completed + cancelled`: a submit raised it only after the push, when a
+  worker could already have run the task (ENG-8279). It is now raised before
+  the push.
+- Tasks of a registered submitter could stay in its queue for ever
+  (ENG-8294). `releaseSubmitter` freed the slot and then hid its queue from
+  the workers, also if another thread had registered for the slot meanwhile.
+  It also stopped emptying the queue when it lost a race for a task to a
+  worker, with `queue_kind = .chase_lev`. Regression:
+  `tests/integration/submitter_lifecycle.zig`.
+- Two `shutdown` calls at the same time joined the same threads twice, which
+  hung or crashed the process (ENG-8295). One of them joins now, and the
+  others wait until it has.
+- A `shutdown` after another one ignored its mode and its `timeout_ns` and
+  waited for the running tasks without a limit; so did `deinit` with
+  `deinit_timeout_ns`, for example after a `shutdown` that timed out, and it
+  never logged its warning (ENG-8295). Every `shutdown` now waits with its
+  own limit, so a later one can return `error.Timeout` too, and
+  `.cancel_pending` cancels what is queued also after a `.drain` that timed
+  out. `deinit` logs its warning after `deinit_timeout_ns` and then, as
+  before, waits for the workers before it frees anything. Regression:
+  `tests/integration/repeated_shutdown.zig`.
+- `Stats.queue_depth_peak` could become a number close to 2^64 for good, and
+  `queue_depth_current` for a moment, when workers ran tasks of a batch
+  before the batch had counted them (ENG-8295).
+
 ## [0.2.12] - 2026-11-15
 
 ### Fixed

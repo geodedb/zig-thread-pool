@@ -381,9 +381,9 @@ sequenceDiagram
     participant Sub as Submitter thread
     participant Counter as counters + lane_counter
     participant Park as parked worker
-    Note over Sub: enqueuePush succeeded
-    Sub->>Counter: submitted.fetchAdd(1, .monotonic)
     Sub->>Counter: lane_counter.fetchAdd(1, .seq_cst)  [park handshake]
+    Sub->>Counter: submitted.fetchAdd(1, .monotonic)
+    Note over Sub: push, or take both counts back if the queue is full
     Sub->>Counter: parked_workers / waking_workers .load(.seq_cst)
     alt batch boundary (submitted % wake_coalesce_batch == 0) or (parked_workers > 0 and waking_workers == 0)
         Sub->>Park: scanAndWake(lane)
@@ -526,8 +526,21 @@ Key subtleties:
 - `task_desc_live == 0` is the post-shutdown invariant; DescCache drain
   order matters (see [DescCache](#desccache-spsc-lifo)).
 - `shutdown(.drain)` with `backpressure = .block` is fine — the submit
-  path sees `shutting_down` and returns `error.PoolShutdown` before it
-  can block on a full queue.
+  path sees the state change and returns `error.ShutdownInProgress` before
+  it can block on a full queue.
+- A submit racing `shutdown` is either refused or waited for. `submit`
+  counts its task in `queued_tasks` *before* pushing it and then checks
+  the state (`src/pool.zig::countBeforePush`); `submitBatch` announces
+  itself in `batches_in_progress` and then checks the state. `shutdown`
+  changes the state and then reads those counters. All accesses are
+  seq-cst, so at least one side sees the other. Counting only after the
+  push let `shutdown` stop the workers over tasks it could not see
+  (ENG-8279).
+- `shutdown` may be called several times, also at once. Each call waits with
+  its own limit until nothing is queued or active, and `.cancel_pending`
+  sweeps the queues each time. The first call that finds the pool empty
+  joins the threads (`src/pool.zig::joinOnce`); the others wait for it, since
+  a thread must not be joined twice (ENG-8295).
 - Fuzz harness asserts shutdown terminates within 5 seconds across
   32–256 random ops per iteration.
 

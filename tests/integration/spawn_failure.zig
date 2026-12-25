@@ -11,8 +11,10 @@
 
 const std = @import("std");
 const thread_pool = @import("thread_pool");
+const common = @import("../common.zig");
 
 test "F-002: partial init failure does not UAF or leak" {
+    try common.skipIfBlockingWorkerRequired();
     // Iterate over a range of failure-injection indices; one or more of these
     // will land between worker spawns and exercise the F-002 path. Step of 1
     // so no candidate index is skipped — spawn-failure landing is

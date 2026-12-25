@@ -16,41 +16,42 @@
 //! own local queue, where the lane's workers cannot steal them
 //! (`laneMask`), so they waited for the helper's current task to finish.
 //!
-//! Every test parks the pool's workers on a 500 ms timer and bounds task
-//! start latency at 50 ms: a task that waited for a timer is unmistakable,
-//! and a woken worker starts in well under a millisecond.
+//! Every test parks the pool's workers on a timer that does not fire during
+//! the test, so a task that no wake-up reached never starts and the wait for
+//! it fails. No test measures time: a bound on the start latency failed on
+//! busy machines.
 
 const std = @import("std");
 const thread_pool = @import("thread_pool");
 const common = @import("../common.zig");
 
-const park_ns: u64 = 500 * std.time.ns_per_ms;
-const start_bound_ns: u64 = 50 * std.time.ns_per_ms;
-const wait_limit_ns: u64 = 10 * std.time.ns_per_s;
+const park_ns: u64 = 10 * std.time.ns_per_min;
+const wait_limit_ns: u64 = common.wait_limit_ns;
+/// Longer than any wait for a start: tasks that let go of their workers
+/// before it expired would start the tasks that no wake-up reached.
+const hold_limit_ns: u64 = 3 * wait_limit_ns;
 
 fn nowNs() u64 {
     return @intCast(thread_pool.clock.nanoTimestamp());
 }
 
-/// Tasks of one round. Each records when it started and, if `hold`,
-/// keeps its worker busy until `release`.
+/// Tasks of one round. Each counts its start and, if `hold`, keeps its
+/// worker busy until `release`.
 const Round = struct {
     hold: bool,
     started: std.atomic.Value(u32) = .init(0),
     finished: std.atomic.Value(u32) = .init(0),
     release: std.atomic.Value(bool) = .init(false),
-    last_start_ns: std.atomic.Value(u64) = .init(0),
     /// Bit `i` set once a task of this round ran on worker `i`.
     ran_on: std.atomic.Value(u64) = .init(0),
 };
 
 fn roundTask(raw_ctx: *anyopaque, runtime: *thread_pool.TaskContext) void {
     const r: *Round = @ptrCast(@alignCast(raw_ctx));
-    _ = r.last_start_ns.fetchMax(nowNs(), .acq_rel);
     _ = r.ran_on.fetchOr(@as(u64, 1) << @intCast(runtime.worker_index), .acq_rel);
     _ = r.started.fetchAdd(1, .acq_rel);
     if (r.hold) {
-        const deadline = nowNs() + wait_limit_ns;
+        const deadline = nowNs() + hold_limit_ns;
         while (!r.release.load(.acquire) and nowNs() < deadline) {
             thread_pool.clock.sleep(100 * std.time.ns_per_us);
         }
@@ -59,16 +60,11 @@ fn roundTask(raw_ctx: *anyopaque, runtime: *thread_pool.TaskContext) void {
 }
 
 fn waitAtLeast(counter: *const std.atomic.Value(u32), want: u32) !void {
-    if (!waitAtLeastFor(counter, want, wait_limit_ns)) return error.Timeout;
-}
-
-fn waitAtLeastFor(counter: *const std.atomic.Value(u32), want: u32, limit_ns: u64) bool {
-    const deadline = nowNs() + limit_ns;
+    const deadline = nowNs() + wait_limit_ns;
     while (counter.load(.acquire) < want) {
-        if (nowNs() >= deadline) return false;
+        if (nowNs() >= deadline) return error.Timeout;
         thread_pool.clock.sleep(50 * std.time.ns_per_us);
     }
-    return true;
 }
 
 /// Wait until every worker has entered its park section: `parks` counts
@@ -91,11 +87,18 @@ fn waitAllParked(pool: *thread_pool.ThreadPool, workers: usize) !void {
     thread_pool.clock.sleep(2 * std.time.ns_per_ms);
 }
 
+/// Ends the pool after a failed round, so that no task can still reach the
+/// round on the caller's stack, and the test reports its own error.
+fn cancelRest(pool: *thread_pool.ThreadPool) void {
+    pool.shutdown(.cancel_pending, wait_limit_ns) catch
+        @panic("SONNY-6479 test: tasks did not finish");
+}
+
 const Submit = enum { one_by_one, batch };
 
-/// One round: park every worker, submit `tasks` tasks, and return how long
-/// after the submit started the last of them began running.
-fn runRound(pool: *thread_pool.ThreadPool, workers: usize, tasks: u32, hold: bool, how: Submit) !u64 {
+/// One round: park every worker, submit `tasks` tasks, and wait until all
+/// of them run. Fails if one was left to the park timer.
+fn runRound(pool: *thread_pool.ThreadPool, workers: usize, tasks: u32, hold: bool, how: Submit) !void {
     try waitAllParked(pool, workers);
     var round: Round = .{ .hold = hold };
     var submitted: u32 = 0;
@@ -103,11 +106,10 @@ fn runRound(pool: *thread_pool.ThreadPool, workers: usize, tasks: u32, hold: boo
     // can still run.
     defer {
         round.release.store(true, .release);
-        waitAtLeast(&round.finished, submitted) catch @panic("SONNY-6479 test: tasks did not finish");
+        waitAtLeast(&round.finished, submitted) catch cancelRest(pool);
     }
     var batch: [16]thread_pool.BatchTask = undefined;
     std.debug.assert(tasks <= batch.len);
-    const submitted_at = nowNs();
     switch (how) {
         .one_by_one => for (0..tasks) |_| {
             _ = try pool.submit(roundTask, @ptrCast(&round), .{});
@@ -120,26 +122,13 @@ fn runRound(pool: *thread_pool.ThreadPool, workers: usize, tasks: u32, hold: boo
             try std.testing.expectEqual(@as(usize, tasks), result.submitted);
         },
     }
-    try waitAtLeast(&round.started, tasks);
-    return round.last_start_ns.load(.acquire) -| submitted_at;
-}
-
-fn expectPrompt(name: []const u8, worst_ns: u64) !void {
-    if (worst_ns >= start_bound_ns) {
-        std.debug.print("{s}: a task started {d} ms late (bound {d} ms, park {d} ms)\n", .{
-            name,
-            worst_ns / std.time.ns_per_ms,
-            start_bound_ns / std.time.ns_per_ms,
-            park_ns / std.time.ns_per_ms,
-        });
-        return error.TaskWaitedForParkTimer;
-    }
+    waitAtLeast(&round.started, tasks) catch return error.TaskWaitedForParkTimer;
 }
 
 // Path 1: one task at a time into an idle pool with the default
 // `wake_coalesce_batch`. Before the fix only the submits that landed on a
 // multiple of 32 woke a worker.
-fn idleSubmitStartsPromptly(variant: thread_pool.SchedulerVariant) !void {
+fn idleSubmitWakesWorker(variant: thread_pool.SchedulerVariant) !void {
     try common.skipIfSchedulerVariantIncompatible(variant);
     const workers: usize = 2;
     var pool = try thread_pool.ThreadPool.init(std.testing.allocator, .{
@@ -149,28 +138,27 @@ fn idleSubmitStartsPromptly(variant: thread_pool.SchedulerVariant) !void {
         .local_queue_capacity = 32,
         .scheduler_variant = variant,
         .idle_park_after_ns = park_ns,
+        .deinit_timeout_ns = std.time.ns_per_s, // after a failure
         .timestamp_mode = common.default_timestamp_mode,
     });
     defer pool.deinit();
 
-    var worst: u64 = 0;
-    for (0..16) |_| worst = @max(worst, try runRound(&pool, workers, 1, false, .one_by_one));
-    try expectPrompt("idle submit", worst);
+    for (0..16) |_| try runRound(&pool, workers, 1, false, .one_by_one);
 }
 
 test "SONNY-6479: a task submitted to an idle pool wakes a parked worker (global_queue)" {
-    try idleSubmitStartsPromptly(.global_queue);
+    try idleSubmitWakesWorker(.global_queue);
 }
 
 test "SONNY-6479: a task submitted to an idle pool wakes a parked worker (work_stealing)" {
-    try idleSubmitStartsPromptly(.work_stealing);
+    try idleSubmitWakesWorker(.work_stealing);
 }
 
 // Path 2: as many long tasks as workers, on the default lane, with one
 // worker reserved for the blocking lane. The last task can only run on the
 // blocking worker (`rebalanceLane`). `wake_coalesce_batch = 1` takes path 1
-// out of the picture, as geode configures its pools.
-fn blockingWorkerHelpsPromptly(variant: thread_pool.SchedulerVariant) !void {
+// out of the picture.
+fn blockingWorkerHelps(variant: thread_pool.SchedulerVariant) !void {
     try common.skipIfSchedulerVariantIncompatible(variant);
     const workers: usize = 8;
     var pool = try thread_pool.ThreadPool.init(std.testing.allocator, .{
@@ -183,21 +171,20 @@ fn blockingWorkerHelpsPromptly(variant: thread_pool.SchedulerVariant) !void {
         .blocking_workers = 1,
         .wake_coalesce_batch = 1,
         .idle_park_after_ns = park_ns,
+        .deinit_timeout_ns = std.time.ns_per_s, // after a failure
         .timestamp_mode = common.default_timestamp_mode,
     });
     defer pool.deinit();
 
-    var worst: u64 = 0;
-    for (0..4) |_| worst = @max(worst, try runRound(&pool, workers, workers, true, .one_by_one));
-    try expectPrompt("default lane with blocking helper", worst);
+    for (0..4) |_| try runRound(&pool, workers, workers, true, .one_by_one);
 }
 
 test "SONNY-6479: default-lane work wakes the parked blocking worker when no default worker is parked (global_queue)" {
-    try blockingWorkerHelpsPromptly(.global_queue);
+    try blockingWorkerHelps(.global_queue);
 }
 
 test "SONNY-6479: default-lane work wakes the parked blocking worker when no default worker is parked (work_stealing)" {
-    try blockingWorkerHelpsPromptly(.work_stealing);
+    try blockingWorkerHelps(.work_stealing);
 }
 
 // Path 3: one `submitBatch` of as many long tasks as workers into an idle
@@ -212,13 +199,12 @@ fn batchWakesEnoughWorkers(variant: thread_pool.SchedulerVariant) !void {
         .local_queue_capacity = 32,
         .scheduler_variant = variant,
         .idle_park_after_ns = park_ns,
+        .deinit_timeout_ns = std.time.ns_per_s, // after a failure
         .timestamp_mode = common.default_timestamp_mode,
     });
     defer pool.deinit();
 
-    var worst: u64 = 0;
-    for (0..4) |_| worst = @max(worst, try runRound(&pool, workers, workers, true, .batch));
-    try expectPrompt("submitBatch", worst);
+    for (0..4) |_| try runRound(&pool, workers, workers, true, .batch);
 }
 
 test "SONNY-6479: submitBatch wakes one parked worker per task (global_queue)" {
@@ -251,6 +237,7 @@ fn helperLeavesWorkStealable(variant: thread_pool.SchedulerVariant) !void {
         .blocking_workers = 1,
         .wake_coalesce_batch = 1,
         .idle_park_after_ns = park_ns,
+        .deinit_timeout_ns = std.time.ns_per_s, // after a failure
         .timestamp_mode = common.default_timestamp_mode,
     });
     defer pool.deinit();
@@ -267,8 +254,8 @@ fn helperLeavesWorkStealable(variant: thread_pool.SchedulerVariant) !void {
         defer {
             busy.release.store(true, .release);
             later.release.store(true, .release);
-            waitAtLeast(&busy.finished, busy_n) catch @panic("SONNY-6479 test: tasks did not finish");
-            waitAtLeast(&later.finished, later_n) catch @panic("SONNY-6479 test: tasks did not finish");
+            waitAtLeast(&busy.finished, busy_n) catch cancelRest(&pool);
+            waitAtLeast(&later.finished, later_n) catch cancelRest(&pool);
         }
 
         for (0..default_workers) |_| {
@@ -287,11 +274,10 @@ fn helperLeavesWorkStealable(variant: thread_pool.SchedulerVariant) !void {
         try waitAtLeast(&later.started, 1);
         try std.testing.expectEqual(@as(u64, 1), later.ran_on.load(.acquire));
 
-        const freed_at = nowNs();
+        // The blocking worker's own task holds on, so only the default
+        // workers can start the others.
         busy.release.store(true, .release);
-        const all_started = waitAtLeastFor(&later.started, later_tasks, 4 * park_ns);
-        const waited = if (all_started) later.last_start_ns.load(.acquire) -| freed_at else 4 * park_ns;
-        try expectPrompt("tasks left behind by the blocking worker", waited);
+        waitAtLeast(&later.started, later_tasks) catch return error.TasksLeftBehindByBlockingWorker;
         rounds += 1;
     }
 }

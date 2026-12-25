@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const thread_pool = @import("thread_pool");
+const common = @import("../common.zig");
 
 const Shape = struct {
     name: []const u8,
@@ -39,6 +40,7 @@ const shapes = [_]Shape{
 const max_index = 512;
 
 test "SONNY-6593: every allocation failure in ThreadPool.init frees what init allocated" {
+    try common.skipIfBlockingWorkerRequired();
     for (shapes) |shape| {
         var leaked = std.ArrayList(usize).empty;
         defer leaked.deinit(std.testing.allocator);

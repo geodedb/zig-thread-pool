@@ -27,16 +27,27 @@ comptime {
     _ = @import("integration/allocate_storage_failure.zig");
 }
 
-fn waitUntilGateStarted(ctx: *common.GateTaskContext) !void {
-    const deadline = thread_pool.clock.nanoTimestamp() + (5 * std.time.ns_per_s);
-    while (thread_pool.clock.nanoTimestamp() < deadline) {
-        if (ctx.started.load(.acquire)) return;
-        thread_pool.clock.sleep(100_000);
-    }
-    return error.Timeout;
+// ENG-8279 regression test: shutdown racing a submit strands no task
+comptime {
+    _ = @import("integration/shutdown_submit_race.zig");
+}
+
+// ENG-8279 regression test: a batch larger than the local queue loses no task
+comptime {
+    _ = @import("integration/small_local_queue.zig");
+}
+
+// ENG-8295 regression test: several shutdowns of one pool
+comptime {
+    _ = @import("integration/repeated_shutdown.zig");
+}
+
+fn overflowSpawned(pool: *thread_pool.ThreadPool) bool {
+    return pool.statsSnapshot().overflow_spawns >= 1;
 }
 
 test "multi-producer contention completes all tasks on work stealing scheduler" {
+    try common.skipIfSchedulerVariantIncompatible(.work_stealing);
     var pool = try thread_pool.ThreadPool.init(std.testing.allocator, .{
         .min_threads = 4,
         .max_threads = 4,
@@ -70,7 +81,7 @@ test "multi-producer contention completes all tasks on work stealing scheduler" 
 }
 
 test "batch submission with wait group completes" {
-    var pool = try thread_pool.ThreadPool.init(std.testing.allocator, common.defaultConfig(.global_queue));
+    var pool = try thread_pool.ThreadPool.init(std.testing.allocator, common.defaultConfig(try common.variantOr(.global_queue, 0)));
     defer pool.deinit();
 
     var wg = pool.waitGroup();
@@ -95,7 +106,7 @@ test "blocking tasks do not wedge the pool" {
         .max_threads = 4,
         .queue_capacity = 128,
         .local_queue_capacity = 32,
-        .scheduler_variant = .work_stealing,
+        .scheduler_variant = try common.variantOr(.work_stealing, 1),
         .allow_blocking_lane = true,
         .blocking_workers = 1,
         .worker_scratch_cap_bytes = 1024,
@@ -124,7 +135,7 @@ test "blocking lane rejected when allow_blocking_lane is false" {
         .max_threads = 2,
         .queue_capacity = 16,
         .local_queue_capacity = 8,
-        .scheduler_variant = .work_stealing,
+        .scheduler_variant = try common.variantOr(.work_stealing, 0),
         .worker_scratch_cap_bytes = 512,
     });
     defer pool.deinit();
@@ -140,7 +151,7 @@ test "default-lane submissions unaffected by blocking_workers = 0" {
         .max_threads = 4,
         .queue_capacity = 128,
         .local_queue_capacity = 32,
-        .scheduler_variant = .work_stealing,
+        .scheduler_variant = try common.variantOr(.work_stealing, 0),
         .worker_scratch_cap_bytes = 1024,
     });
     defer pool.deinit();
@@ -160,7 +171,7 @@ test "blocking worker isolates CPU pool from stalled blocking task" {
         .max_threads = 4,
         .queue_capacity = 128,
         .local_queue_capacity = 32,
-        .scheduler_variant = .work_stealing,
+        .scheduler_variant = try common.variantOr(.work_stealing, 1),
         .allow_blocking_lane = true,
         .blocking_workers = 1,
         .worker_scratch_cap_bytes = 1024,
@@ -184,6 +195,7 @@ test "blocking worker isolates CPU pool from stalled blocking task" {
 }
 
 test "lane_extension variant accepted with blocking_workers > 0" {
+    try common.skipIfSchedulerVariantIncompatible(.lane_extension);
     var pool = try thread_pool.ThreadPool.init(std.testing.allocator, .{
         .min_threads = 4,
         .max_threads = 4,
@@ -218,7 +230,7 @@ test "blocking_backpressure config forces return_error on full blocking queue" {
         .max_threads = 2,
         .queue_capacity = 64,
         .local_queue_capacity = 16,
-        .scheduler_variant = .work_stealing,
+        .scheduler_variant = try common.variantOr(.work_stealing, 1),
         .allow_blocking_lane = true,
         .blocking_workers = 1,
         .blocking_queue_capacity = 2,
@@ -230,12 +242,13 @@ test "blocking_backpressure config forces return_error on full blocking queue" {
     var wg = pool.waitGroup();
     var counter = common.Counter{};
     var gate = common.GateTaskContext{ .counter = &counter };
+    defer gate.release.store(true, .release);
     // Long sleep so the blocking worker stays occupied while we fill the queue.
     var sleeper = common.SleepTaskContext{ .counter = &counter, .sleep_ns = 100 * std.time.ns_per_ms };
 
     // Deterministically occupy the blocking worker, then fill the queue.
     _ = try pool.submit(common.gateTask, @ptrCast(&gate), .{ .wait_group = &wg, .lane = .blocking });
-    try waitUntilGateStarted(&gate);
+    try common.waitGateStarted(&gate);
     _ = try pool.submit(common.sleepTask, @ptrCast(&sleeper), .{
         .wait_group = &wg,
         .lane = .blocking,
@@ -268,7 +281,7 @@ test "full blocking queue does not block default-lane submitters" {
         .max_threads = 4,
         .queue_capacity = 128,
         .local_queue_capacity = 32,
-        .scheduler_variant = .work_stealing,
+        .scheduler_variant = try common.variantOr(.work_stealing, 1),
         .allow_blocking_lane = true,
         .blocking_workers = 1,
         .blocking_queue_capacity = 2,
@@ -279,12 +292,13 @@ test "full blocking queue does not block default-lane submitters" {
     var wg = pool.waitGroup();
     var counter = common.Counter{};
     var gate = common.GateTaskContext{ .counter = &counter };
+    defer gate.release.store(true, .release);
     var sleeper = common.SleepTaskContext{ .counter = &counter, .sleep_ns = 50 * std.time.ns_per_ms };
 
     // Saturate the blocking lane deterministically: 1 gated task in flight +
     // 2 queued.
     _ = try pool.submit(common.gateTask, @ptrCast(&gate), .{ .wait_group = &wg, .lane = .blocking });
-    try waitUntilGateStarted(&gate);
+    try common.waitGateStarted(&gate);
     _ = try pool.submit(common.sleepTask, @ptrCast(&sleeper), .{
         .wait_group = &wg,
         .lane = .blocking,
@@ -296,15 +310,18 @@ test "full blocking queue does not block default-lane submitters" {
         .backpressure = .return_error,
     });
 
-    // Default-lane submissions: must complete quickly regardless of the
-    // blocking-lane saturation.
-    const start = thread_pool.clock.nanoTimestamp();
+    // Default-lane submits get through and their tasks finish while the gate
+    // keeps the blocking lane full. The timeout only turns a hang into a
+    // failure.
+    var default_wg = pool.waitGroup();
     for (0..64) |_| {
-        _ = try pool.submit(common.counterTask, @ptrCast(&counter), .{ .wait_group = &wg });
+        _ = try pool.submit(common.counterTask, @ptrCast(&counter), .{
+            .wait_group = &default_wg,
+            .backpressure = .block_with_timeout,
+            .timeout_ns = common.wait_limit_ns,
+        });
     }
-    const elapsed_submit_ns: u64 = @intCast(thread_pool.clock.nanoTimestamp() - start);
-    // 64 non-contended submits should take far less than one blocking sleep.
-    try std.testing.expect(elapsed_submit_ns < 25 * std.time.ns_per_ms);
+    try common.waitPendingZero(&default_wg, common.wait_limit_ns);
 
     gate.release.store(true, .release);
     wg.wait();
@@ -320,7 +337,7 @@ test "blocking_queue_capacity sized independently of queue_capacity" {
         .max_threads = 4,
         .queue_capacity = 512,
         .local_queue_capacity = 64,
-        .scheduler_variant = .work_stealing,
+        .scheduler_variant = try common.variantOr(.work_stealing, 1),
         .allow_blocking_lane = true,
         .blocking_workers = 1,
         .blocking_queue_capacity = 4,
@@ -331,11 +348,12 @@ test "blocking_queue_capacity sized independently of queue_capacity" {
     var wg = pool.waitGroup();
     var counter = common.Counter{};
     var gate = common.GateTaskContext{ .counter = &counter };
+    defer gate.release.store(true, .release);
     var sleeper = common.SleepTaskContext{ .counter = &counter, .sleep_ns = 100 * std.time.ns_per_ms };
 
     // 1 gated task in flight + 4 queued = 5 accepted. The 6th must fail.
     _ = try pool.submit(common.gateTask, @ptrCast(&gate), .{ .wait_group = &wg, .lane = .blocking });
-    try waitUntilGateStarted(&gate);
+    try common.waitGateStarted(&gate);
     for (0..4) |_| {
         _ = try pool.submit(common.sleepTask, @ptrCast(&sleeper), .{
             .wait_group = &wg,
@@ -368,7 +386,7 @@ test "blocking worker rebalances to default lane when blocking_inject is empty" 
         .max_threads = 2,
         .queue_capacity = 1024,
         .local_queue_capacity = 64,
-        .scheduler_variant = .lane_extension,
+        .scheduler_variant = try common.variantOr(.lane_extension, 1),
         .allow_blocking_lane = true,
         .blocking_workers = 1,
         .worker_scratch_cap_bytes = 1024,
@@ -389,17 +407,16 @@ test "blocking worker rebalances to default lane when blocking_inject is empty" 
 
 test "cpu_helps_blocking opt-in lets default workers drain blocking lane" {
     // Slice L3: with cpu_helps_blocking = true, a default worker will fall back
-    // to the blocking lane after finding its own lane empty. Use a single
-    // blocking worker with a long-sleeping task blocking it, and submit many
-    // fast blocking tasks — without CPU help they'd serialize behind the
-    // sleeper; with CPU help, default workers drain them in parallel.
+    // to the blocking lane after finding its own lane empty. A gate keeps the
+    // only blocking worker busy, so fast blocking tasks can finish only on
+    // default workers.
     var pool = try thread_pool.ThreadPool.init(std.testing.allocator, .{
         .min_threads = 3,
         .max_threads = 3,
         .queue_capacity = 1024,
         .blocking_queue_capacity = 256,
         .local_queue_capacity = 64,
-        .scheduler_variant = .lane_extension,
+        .scheduler_variant = try common.variantOr(.lane_extension, 1),
         .allow_blocking_lane = true,
         .blocking_workers = 1,
         .cpu_helps_blocking = true,
@@ -410,25 +427,22 @@ test "cpu_helps_blocking opt-in lets default workers drain blocking lane" {
     var wg = pool.waitGroup();
     var counter = common.Counter{};
 
-    // Wedge the blocking worker on a long sleep.
-    var sleeper = common.SleepTaskContext{ .counter = &counter, .sleep_ns = 200 * std.time.ns_per_ms };
-    _ = try pool.submit(common.sleepTask, @ptrCast(&sleeper), .{ .wait_group = &wg, .lane = .blocking });
+    // Occupy the blocking worker. A default worker may take the gate instead;
+    // then the blocking worker and the other default worker drain the lane.
+    var gate = common.GateTaskContext{ .counter = &counter };
+    defer gate.release.store(true, .release);
+    _ = try pool.submit(common.gateTask, @ptrCast(&gate), .{ .wait_group = &wg, .lane = .blocking });
+    try common.waitGateStarted(&gate);
 
-    // Flood the blocking lane with fast work. Default workers must help drain.
+    var fast_wg = pool.waitGroup();
     for (0..128) |_| {
-        _ = try pool.submit(common.counterTask, @ptrCast(&counter), .{ .wait_group = &wg, .lane = .blocking });
+        _ = try pool.submit(common.counterTask, @ptrCast(&counter), .{ .wait_group = &fast_wg, .lane = .blocking });
     }
+    try common.waitPendingZero(&fast_wg, common.wait_limit_ns);
 
-    const start = thread_pool.clock.nanoTimestamp();
+    gate.release.store(true, .release);
     wg.wait();
-    const elapsed_ns: u64 = @intCast(thread_pool.clock.nanoTimestamp() - start);
-
     try std.testing.expectEqual(@as(u64, 129), counter.value.load(.acquire));
-    // The 128 fast blocking tasks should complete in parallel with the sleeper,
-    // not serialized after it. Bound generously: 2x the sleeper (400ms) is
-    // still well under the ~25s it would take if every fast task queued
-    // behind the sleeper at 200ms each on a single blocking worker.
-    try std.testing.expect(elapsed_ns < 400 * std.time.ns_per_ms);
 }
 
 test "watchdog detects stalled default-lane task" {
@@ -440,7 +454,7 @@ test "watchdog detects stalled default-lane task" {
         .max_threads = 2,
         .queue_capacity = 64,
         .local_queue_capacity = 16,
-        .scheduler_variant = .work_stealing,
+        .scheduler_variant = try common.variantOr(.work_stealing, 0),
         .watchdog_interval_ns = 5 * std.time.ns_per_ms,
         .blocking_promotion_timeout_ns = 10 * std.time.ns_per_ms,
         .max_overflow_workers = 1,
@@ -450,15 +464,18 @@ test "watchdog detects stalled default-lane task" {
 
     var wg = pool.waitGroup();
     var counter = common.Counter{};
-    // Task runs for 100ms — well above the 10ms stall threshold, giving the
-    // watchdog (5ms interval) many opportunities to observe it.
-    var sleeper = common.SleepTaskContext{ .counter = &counter, .sleep_ns = 100 * std.time.ns_per_ms };
-    _ = try pool.submit(common.sleepTask, @ptrCast(&sleeper), .{ .wait_group = &wg });
+    // The task runs until the watchdog has seen it stall.
+    var gate = common.GateTaskContext{ .counter = &counter };
+    defer gate.release.store(true, .release);
+    _ = try pool.submit(common.gateTask, @ptrCast(&gate), .{ .wait_group = &wg });
+    try common.waitUntil(&pool, struct {
+        fn stallSeen(p: *thread_pool.ThreadPool) bool {
+            return p.statsSnapshot().watchdog_stalls_detected >= 1;
+        }
+    }.stallSeen);
 
+    gate.release.store(true, .release);
     wg.wait();
-
-    const stats = pool.statsSnapshot();
-    try std.testing.expect(stats.watchdog_stalls_detected >= 1);
 }
 
 test "watchdog disabled produces zero stall counts" {
@@ -470,7 +487,7 @@ test "watchdog disabled produces zero stall counts" {
         .max_threads = 2,
         .queue_capacity = 64,
         .local_queue_capacity = 16,
-        .scheduler_variant = .work_stealing,
+        .scheduler_variant = try common.variantOr(.work_stealing, 0),
         .worker_scratch_cap_bytes = 512,
     });
     defer pool.deinit();
@@ -496,7 +513,7 @@ test "default workers ignore blocking lane without cpu_helps_blocking" {
         .queue_capacity = 1024,
         .blocking_queue_capacity = 64,
         .local_queue_capacity = 64,
-        .scheduler_variant = .lane_extension,
+        .scheduler_variant = try common.variantOr(.lane_extension, 1),
         .allow_blocking_lane = true,
         .blocking_workers = 1,
         // cpu_helps_blocking defaults to false
@@ -532,7 +549,7 @@ test "overflow worker spawned when default workers stall" {
         .max_threads = 2,
         .queue_capacity = 64,
         .local_queue_capacity = 16,
-        .scheduler_variant = .work_stealing,
+        .scheduler_variant = try common.variantOr(.work_stealing, 0),
         .watchdog_interval_ns = 5 * std.time.ns_per_ms,
         .blocking_promotion_timeout_ns = 10 * std.time.ns_per_ms,
         .max_overflow_workers = 1,
@@ -544,20 +561,19 @@ test "overflow worker spawned when default workers stall" {
     var counter = common.Counter{};
 
     var gate1 = common.GateTaskContext{ .counter = &counter };
+    defer gate1.release.store(true, .release);
     var gate2 = common.GateTaskContext{ .counter = &counter };
+    defer gate2.release.store(true, .release);
     _ = try pool.submit(common.gateTask, @ptrCast(&gate1), .{ .wait_group = &wg });
     _ = try pool.submit(common.gateTask, @ptrCast(&gate2), .{ .wait_group = &wg });
-    try waitUntilGateStarted(&gate1);
-    try waitUntilGateStarted(&gate2);
+    try common.waitGateStarted(&gate1);
+    try common.waitGateStarted(&gate2);
 
     for (0..16) |_| {
         _ = try pool.submit(common.counterTask, @ptrCast(&counter), .{ .wait_group = &wg });
     }
 
-    thread_pool.clock.sleep(50 * std.time.ns_per_ms);
-
-    const stats = pool.statsSnapshot();
-    try std.testing.expect(stats.overflow_spawns >= 1);
+    try common.waitUntil(&pool, overflowSpawned);
 
     gate1.release.store(true, .release);
     gate2.release.store(true, .release);
@@ -572,7 +588,7 @@ test "overflow worker self-retires after idle period" {
         .max_threads = 2,
         .queue_capacity = 64,
         .local_queue_capacity = 16,
-        .scheduler_variant = .work_stealing,
+        .scheduler_variant = try common.variantOr(.work_stealing, 0),
         .watchdog_interval_ns = 5 * std.time.ns_per_ms,
         .blocking_promotion_timeout_ns = 10 * std.time.ns_per_ms,
         .max_overflow_workers = 1,
@@ -584,29 +600,30 @@ test "overflow worker self-retires after idle period" {
     var counter = common.Counter{};
 
     var gate1 = common.GateTaskContext{ .counter = &counter };
+    defer gate1.release.store(true, .release);
     var gate2 = common.GateTaskContext{ .counter = &counter };
+    defer gate2.release.store(true, .release);
     _ = try pool.submit(common.gateTask, @ptrCast(&gate1), .{ .wait_group = &wg });
     _ = try pool.submit(common.gateTask, @ptrCast(&gate2), .{ .wait_group = &wg });
-    try waitUntilGateStarted(&gate1);
-    try waitUntilGateStarted(&gate2);
+    try common.waitGateStarted(&gate1);
+    try common.waitGateStarted(&gate2);
 
     for (0..4) |_| {
         _ = try pool.submit(common.counterTask, @ptrCast(&counter), .{ .wait_group = &wg });
     }
 
-    thread_pool.clock.sleep(30 * std.time.ns_per_ms);
-    const stats1 = pool.statsSnapshot();
-    try std.testing.expect(stats1.overflow_spawns >= 1);
+    try common.waitUntil(&pool, overflowSpawned);
 
     gate1.release.store(true, .release);
     gate2.release.store(true, .release);
     wg.wait();
 
-    thread_pool.clock.sleep(40 * std.time.ns_per_ms);
-
-    const stats2 = pool.statsSnapshot();
-    try std.testing.expect(stats2.overflow_retires >= 1);
-    try std.testing.expectEqual(@as(u64, 0), stats2.overflow_active);
+    try common.waitUntil(&pool, struct {
+        fn allRetired(p: *thread_pool.ThreadPool) bool {
+            const stats = p.statsSnapshot();
+            return stats.overflow_retires >= 1 and stats.overflow_active == 0;
+        }
+    }.allRetired);
 }
 
 test "Q-NEW-10: shutdown retires overflow workers in the accounting" {
@@ -622,7 +639,7 @@ test "Q-NEW-10: shutdown retires overflow workers in the accounting" {
         .max_threads = 2,
         .queue_capacity = 64,
         .local_queue_capacity = 16,
-        .scheduler_variant = .work_stealing,
+        .scheduler_variant = try common.variantOr(.work_stealing, 0),
         .watchdog_interval_ns = 5 * std.time.ns_per_ms,
         .blocking_promotion_timeout_ns = 10 * std.time.ns_per_ms,
         .max_overflow_workers = 2,
@@ -634,23 +651,19 @@ test "Q-NEW-10: shutdown retires overflow workers in the accounting" {
     var counter = common.Counter{};
 
     var gate1 = common.GateTaskContext{ .counter = &counter };
+    defer gate1.release.store(true, .release);
     var gate2 = common.GateTaskContext{ .counter = &counter };
+    defer gate2.release.store(true, .release);
     _ = try pool.submit(common.gateTask, @ptrCast(&gate1), .{ .wait_group = &wg });
     _ = try pool.submit(common.gateTask, @ptrCast(&gate2), .{ .wait_group = &wg });
-    try waitUntilGateStarted(&gate1);
-    try waitUntilGateStarted(&gate2);
+    try common.waitGateStarted(&gate1);
+    try common.waitGateStarted(&gate2);
 
     for (0..8) |_| {
         _ = try pool.submit(common.counterTask, @ptrCast(&counter), .{ .wait_group = &wg });
     }
 
-    // Wait until the watchdog has spawned at least one overflow worker.
-    var tries: usize = 0;
-    while (tries < 1000) : (tries += 1) {
-        if (pool.statsSnapshot().overflow_spawns >= 1) break;
-        thread_pool.clock.sleep(std.time.ns_per_ms);
-    }
-    try std.testing.expect(pool.statsSnapshot().overflow_spawns >= 1);
+    try common.waitUntil(&pool, overflowSpawned);
 
     gate1.release.store(true, .release);
     gate2.release.store(true, .release);
@@ -672,7 +685,7 @@ test "max_overflow_workers = 0 produces no overflow activity" {
         .max_threads = 2,
         .queue_capacity = 64,
         .local_queue_capacity = 16,
-        .scheduler_variant = .work_stealing,
+        .scheduler_variant = try common.variantOr(.work_stealing, 0),
         .worker_scratch_cap_bytes = 512,
     });
     defer pool.deinit();

@@ -28,7 +28,10 @@ This page summarizes the public surface exported from
   `thread_pool.BatchTask`
 - `ThreadPool.wait(handle)`: wait for a handle created with
   `SubmitOptions.waitable = true`
-- `ThreadPool.waitGroup()`: create a fresh wait group for grouping submissions
+- `ThreadPool.waitGroup()`: create a fresh wait group for grouping submissions;
+  asserts that the pool is running (`WaitGroup{}` does not)
+- `WaitGroup.cancelledCount()`: how many tasks of the group were cancelled
+  before they ran; check it after `wait()` before reading results
 - `ThreadPool.shutdown(mode, timeout_ns)`: stop the pool with either drain or
   cancel semantics
 - `ThreadPool.statsSnapshot()`: read a consistent stats view

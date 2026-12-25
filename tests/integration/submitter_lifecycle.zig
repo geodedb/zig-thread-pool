@@ -3,8 +3,10 @@
 
 const std = @import("std");
 const thread_pool = @import("thread_pool");
+const common = @import("../common.zig");
 
 test "F-005: releaseSubmitter is idempotent" {
+    try common.skipIfBlockingWorkerRequired();
     const gpa = std.testing.allocator;
     var pool = try thread_pool.ThreadPool.init(gpa, .{
         .max_threads = 2,
@@ -21,6 +23,7 @@ test "F-005: releaseSubmitter is idempotent" {
 }
 
 test "F-005: releaseSubmitter bounds-checks idx" {
+    try common.skipIfBlockingWorkerRequired();
     const gpa = std.testing.allocator;
     var pool = try thread_pool.ThreadPool.init(gpa, .{
         .max_threads = 2,
@@ -40,6 +43,7 @@ test "F-005: releaseSubmitter bounds-checks idx" {
 // Pre-fix: panics in safe modes; silently zero-mask in fast modes (every
 // `registerSubmitter` returns `error.NoSubmitterSlots`).
 test "registerSubmitter: max_submitter_queues = 64 yields 64 distinct slots" {
+    try common.skipIfBlockingWorkerRequired();
     const gpa = std.testing.allocator;
     var pool = try thread_pool.ThreadPool.init(gpa, .{
         .max_threads = 4,
@@ -66,6 +70,7 @@ test "registerSubmitter: max_submitter_queues = 64 yields 64 distinct slots" {
 // Boundary at n = 1 — the smallest non-zero clamp output. Validates that the
 // fix's if/else didn't break the common single-submitter path.
 test "registerSubmitter: max_submitter_queues = 1 yields exactly one slot" {
+    try common.skipIfBlockingWorkerRequired();
     const gpa = std.testing.allocator;
     var pool = try thread_pool.ThreadPool.init(gpa, .{
         .max_threads = 2,
@@ -90,7 +95,7 @@ test "PERF-NEW-03: releaseSubmitter drain loses no tasks (drain shutdown + stats
     var pool = try thread_pool.ThreadPool.init(gpa, .{
         .max_threads = 2,
         .queue_capacity = 128,
-        .scheduler_variant = .work_stealing,
+        .scheduler_variant = try common.variantOr(.work_stealing, 0),
         .max_submitter_queues = 2,
         .submitter_queue_capacity = 64,
     });
@@ -142,7 +147,7 @@ test "GAP-0038: cross-thread releaseSubmitter drains the per-submitter desc cach
     var pool = try thread_pool.ThreadPool.init(gpa, .{
         .max_threads = 2,
         .queue_capacity = 128,
-        .scheduler_variant = .work_stealing,
+        .scheduler_variant = try common.variantOr(.work_stealing, 0),
         .max_submitter_queues = 2,
         .submitter_queue_capacity = 64,
     });
@@ -203,11 +208,107 @@ test "GAP-0038: cross-thread releaseSubmitter drains the per-submitter desc cach
     try std.testing.expectEqual(@as(u64, 0), stats_after.task_desc_live);
 }
 
+const Bump = struct {
+    fn task(raw: *anyopaque, _: *thread_pool.TaskContext) void {
+        const counter: *std.atomic.Value(u32) = @ptrCast(@alignCast(raw));
+        _ = counter.fetchAdd(1, .release);
+    }
+};
+
+/// Registers for the slot a release has just freed, and submits through it
+/// once the release has returned.
+const NextOwner = struct {
+    pool: *thread_pool.ThreadPool,
+    hit: std.atomic.Value(u32) = .init(0),
+    registered: std.atomic.Value(bool) = .init(false),
+    released: std.atomic.Value(bool) = .init(false),
+    submitted: std.atomic.Value(bool) = .init(false),
+    leave: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+
+    fn isSet(flag: *std.atomic.Value(bool)) bool {
+        return flag.load(.acquire);
+    }
+
+    fn run(self: *NextOwner) void {
+        const slot = self.pool.registerSubmitter() catch |err| std.debug.panic("no slot: {}", .{err});
+        self.registered.store(true, .release);
+        common.waitUntil(&self.released, isSet) catch {};
+        for (0..8) |_| _ = self.pool.submit(Bump.task, @ptrCast(&self.hit), .{}) catch {};
+        self.submitted.store(true, .release);
+        // Keeps the slot: releasing it would move the tasks to another queue.
+        common.waitUntil(&self.leave, isSet) catch {};
+        self.pool.releaseSubmitter(slot);
+    }
+
+    fn hook(raw: *anyopaque, step: thread_pool.ThreadPool.StepHookForTesting.Step) void {
+        const self: *NextOwner = @ptrCast(@alignCast(raw));
+        if (step != .slot_freed) return;
+        self.thread = std.Thread.spawn(.{}, run, .{self}) catch @panic("cannot spawn a thread");
+        common.waitUntil(&self.registered, isSet) catch {};
+    }
+};
+
+// releaseSubmitter freed the slot and then hid its queue from the workers,
+// also when another thread owned it by then: they never took its tasks.
+test "ENG-8294: a slot that is registered again during its release works" {
+    var config = common.oneWorkerConfig();
+    config.max_submitter_queues = 1;
+    config.submitter_queue_capacity = 64;
+    var pool = try thread_pool.ThreadPool.init(std.testing.allocator, config);
+    defer pool.deinit();
+    const slot = try pool.registerSubmitter();
+    var next = NextOwner{ .pool = &pool };
+    pool.setStepHookForTesting(.{ .ctx = @ptrCast(&next), .run = NextOwner.hook });
+    pool.releaseSubmitter(slot);
+    pool.setStepHookForTesting(null);
+    next.released.store(true, .release);
+    const all_ran = common.waitUntil(&next.hit, struct {
+        fn all(hit: *std.atomic.Value(u32)) bool {
+            return hit.load(.acquire) == 8;
+        }
+    }.all);
+    next.leave.store(true, .release);
+    if (next.thread) |thread| thread.join();
+    try all_ran;
+}
+
+// A steal that loses a race returns nothing, also from a queue that is not
+// empty. releaseSubmitter took that for empty and left the rest behind.
+test "ENG-8294: releaseSubmitter empties the queue while workers take from it" {
+    for ([_]thread_pool.QueueKind{ .ring, .chase_lev }) |kind| {
+        var config = common.oneWorkerConfig();
+        config.max_threads += 3;
+        config.min_threads = config.max_threads;
+        config.queue_capacity = 256;
+        config.queue_kind = kind;
+        config.max_submitter_queues = 1;
+        config.submitter_queue_capacity = 64;
+        var pool = try thread_pool.ThreadPool.init(std.testing.allocator, config);
+        defer pool.deinit();
+        var hit = std.atomic.Value(u32).init(0);
+        for (0..2_000) |_| {
+            var wg: thread_pool.WaitGroup = .{};
+            const slot = try pool.registerSubmitter();
+            for (0..48) |_| _ = try pool.submit(Bump.task, @ptrCast(&hit), .{ .wait_group = &wg, .backpressure = .block });
+            pool.releaseSubmitter(slot);
+            common.waitPendingZero(&wg, common.wait_limit_ns) catch |err| {
+                // Registering shows the workers the queue again, so that
+                // the tasks end before `wg` does.
+                _ = try pool.registerSubmitter();
+                wg.wait();
+                return err;
+            };
+        }
+    }
+}
+
 // Defense-in-depth (paired with the validate() ceiling added alongside the
 // init fix): values above the bitmap cap surface as a typed error rather than
 // being silently clamped. `normalized()` still clamps for the public init
 // path, so this only affects callers that invoke `Config.validate` directly.
 test "Config.validate rejects max_submitter_queues > 64" {
+    try common.skipIfBlockingWorkerRequired();
     const cfg: thread_pool.Config = .{
         .max_threads = 4,
         .min_threads = 4,

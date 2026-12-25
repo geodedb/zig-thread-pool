@@ -11,6 +11,7 @@
 //! wake-coalescing strategy.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 /// otel observability seam. Comptime-no-op when -Dwith_otel=false; the
 /// optimizer drops every `startSubmitSpan` / `endSubmitSpan` call site.
@@ -210,7 +211,51 @@ const EnqueueError = error{
     QueueFull,
     TaskPoolExhausted,
     BlockingLaneDisabled,
+    ShutdownInProgress,
 };
+
+/// Test seam (ENG-8279): called on the submitting or the worker thread at
+/// the points where it races `shutdown`. Exists only in test builds.
+/// Thread-local, so it affects only the thread that installed it.
+const StepHook = struct {
+    ctx: *anyopaque,
+    run: *const fn (*anyopaque, Step) void,
+
+    pub const Step = enum {
+        /// A submit saw the pool running, and the lane's `queued_tasks*`
+        /// does not show the work yet. `submit`: nothing is pushed.
+        /// `submitBatch`: once per count, after the pushes it covers.
+        before_count,
+        /// The next statement pushes the task. `submit` has counted it.
+        before_push,
+        /// A submit pushed its task; a worker may already run it.
+        after_push,
+        /// `submitBatch`: the next statement announces the batch.
+        before_batch,
+        /// A worker claimed a task, which is no longer counted as queued.
+        after_claim,
+        /// `hasQueuedOrPushing`, between its two reads.
+        between_queue_reads,
+        /// `releaseSubmitter` made the slot free for another thread.
+        slot_freed,
+        /// This `shutdown` is about to join the threads of the pool.
+        before_join,
+        /// `deinit` waited for `deinit_timeout_ns` in vain and warned.
+        deinit_timed_out,
+    };
+};
+threadlocal var step_hook: if (builtin.is_test) ?StepHook else void =
+    if (builtin.is_test) null else {};
+
+inline fn testStep(step: StepHook.Step) void {
+    if (builtin.is_test) {
+        if (step_hook) |hook| hook.run(hook.ctx, step);
+    }
+}
+
+/// Who joins the pool's threads: the first `shutdown` that finds nothing
+/// left to run. A thread must not be joined twice (ENG-8295).
+const JoinState = enum { not_joined, joining, joined };
 
 const PoolState = enum(u8) {
     running,
@@ -340,6 +385,17 @@ const LocalQueue = struct {
         };
     }
 
+    /// `stealOne` until the queue is empty. A steal that loses a race returns
+    /// nothing, also from a queue that is not empty, so `null` from
+    /// `stealOne` alone does not end a drain.
+    fn drainOne(self: *LocalQueue) ?QueueEntry {
+        while (self.len() != 0) {
+            if (self.stealOne()) |entry| return entry;
+            std.atomic.spinLoopHint();
+        }
+        return null;
+    }
+
     fn len(self: *LocalQueue) usize {
         return switch (self.kind) {
             .chase_lev => self.chaseLev().len(),
@@ -457,6 +513,9 @@ const Worker = struct {
     /// Guarded by `park_mutex`; the worker moves it into `waking` when its
     /// wait returns, whether the signal or the timeout ended the wait.
     wake_claimed: bool = false,
+    /// Owner-private: how often in a row this worker did not park because a
+    /// task was counted, and then found none. See `Core.idle`.
+    empty_searches: u32 = 0,
     /// Owner-private: this worker is counted in `Counters.waking_workers`
     /// and must call `finishWaking` once it has a task or goes idle.
     waking: bool = false,
@@ -531,6 +590,10 @@ const Worker = struct {
 const Sync = struct {
     completion_mutex: sync.Mutex = .{},
     completion_cond: sync.Condition = .{},
+    /// Guards `join_state`; `join_cond` announces `.joined`.
+    join_mutex: sync.Mutex = .{},
+    join_cond: sync.Condition = .{},
+    join_state: JoinState = .not_joined,
     /// Backpressure primitives: blocked submitters (when queue/descriptor
     /// pool is full) sleep on a lane-scoped condvar rather than polling with
     /// a fixed-interval `Thread.sleep`. `releaseDescriptor` signals the
@@ -561,6 +624,9 @@ const Counters = extern struct {
     // `queued_tasks` is read by workers in nextTask; `submitted` was moved to
     // its own cacheline (below) so submitter writes to `submitted` do not
     // stall worker reads of `queued_tasks`.
+    // `submit` counts its task just before the push, `submitBatch` counts
+    // its tasks after the last push (`batches_in_progress` covers them until
+    // then).
     queued_tasks: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     _pad0a: [cache_line_size - field_size]u8 = undefined,
 
@@ -599,6 +665,15 @@ const Counters = extern struct {
     parked_workers: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     waking_workers: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     _pad1c: [cache_line_size - 2 * field_size]u8 = undefined,
+
+    // === Batches in progress (ENG-8279) ===
+    // `submitBatch` calls that may have pushed tasks they have not counted
+    // in `queued_tasks*` yet. Written twice per batch; read only while the
+    // pool shuts down (`hasQueuedOrPushing`). Not folded into `queued_tasks`:
+    // workers would see tasks that are not pushed yet, and search for them
+    // instead of parking.
+    batches_in_progress: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    _pad1d: [cache_line_size - field_size]u8 = undefined,
 
     // === Diagnostic/cold counters ===
     wakeups: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -999,9 +1074,11 @@ const Core = struct {
             std.log.warn("thread-pool deinit timed out after {d}ms with {d} active tasks and {d} queued", .{
                 self.config.deinit_timeout_ns / std.time.ns_per_ms,
                 self.counters.active_tasks.load(.acquire),
-                self.totalQueuedTasks(),
+                queueDepth(self.totalQueuedTasks()),
             });
-            self.joinAllWorkers();
+            testStep(.deinit_timed_out);
+            // Without a limit: the workers use what is freed below.
+            self.joinOnce(0) catch unreachable;
         };
         self.deinitOwned();
     }
@@ -1050,16 +1127,25 @@ const Core = struct {
         else
             0;
 
+        // The tasks are counted as queued only after they are pushed, so
+        // `shutdown` must not take the pool for empty in between: it would
+        // stop the workers, and the tasks would neither run nor leave their
+        // wait group (ENG-8279). All SC: either the state checks below see
+        // the shutdown before anything is pushed, or `shutdown` and the
+        // workers see this batch and wait for it; see `hasQueuedOrPushing`.
+        self.announceBatch();
+        defer _ = self.counters.batches_in_progress.fetchSub(1, .seq_cst);
+
         var submitted: usize = 0;
         var pending_notify: u64 = 0;
         var i: usize = 0;
         while (i < tasks.len) {
-            if (self.state.load(.acquire) != .running) {
+            if (self.state.load(.seq_cst) != .running) {
                 if (pending_notify > 0) self.notifySubmits(pending_notify, options.lane);
                 if (submitted == 0) return error.ShutdownInProgress;
                 return .{ .submitted = submitted };
             }
-            if (self.enqueuePush(tasks[i].task_fn, tasks[i].ctx, options)) |_| {
+            if (self.enqueuePush(tasks[i].task_fn, tasks[i].ctx, options, .by_batch)) |_| {
                 pending_notify += 1;
                 submitted += 1;
                 i += 1;
@@ -1089,11 +1175,61 @@ const Core = struct {
                     if (submitted == 0) return err;
                     return .{ .submitted = submitted };
                 },
+                error.ShutdownInProgress => unreachable, // only from `.by_push`
             }
         }
         if (pending_notify > 0) self.notifySubmits(pending_notify, options.lane);
         return .{ .submitted = submitted };
     }
+
+    /// Count one task as queued on `lane` before it is pushed, or refuse
+    /// because the pool is shutting down.
+    ///
+    /// `shutdown` stops the workers once nothing is queued or active. A task
+    /// counted only after its push was invisible to it: it could stop the
+    /// workers between a submit's state check and its count, the task stayed
+    /// in the queue, and its wait group never reached zero (ENG-8279).
+    ///
+    /// Why no task is stranded (all SC): this does counter fetchAdd, then
+    /// state load; `shutdown` changes the state, then loads the counters, and
+    /// workers load the counters in `shouldExit` after they read the swapped
+    /// state. Either the state load here sees the shutdown and the submit is
+    /// refused, or it precedes the swap, and then every such counter load
+    /// sees the task: workers stay until it is claimed or uncounted.
+    ///
+    /// Workers that see the count before the push search instead of parking,
+    /// so keep the two close together. If the push fails, the caller calls
+    /// `uncount`.
+    ///
+    /// `submitted` is raised before the push as well: after it a worker may
+    /// run the task and `shutdown` may return, with fewer tasks submitted
+    /// than completed. It comes after the lane counter and the state check,
+    /// so that a refused submit never touches it, and `shutdown` cannot
+    /// return before a failed push has taken it back.
+    inline fn countBeforePush(self: *Core, lane: types.TaskLane) error{ShutdownInProgress}!Counted {
+        const depth = self.addQueued(lane, 1);
+        if (self.state.load(.seq_cst) != .running) {
+            self.decrementQueued(lane);
+            return error.ShutdownInProgress;
+        }
+        return .{ .depth = depth, .prev_submitted = self.counters.submitted.fetchAdd(1, .monotonic) };
+    }
+
+    /// Take back what `countBeforePush` counted, for a push that failed.
+    /// `submitted` first: `shutdown` may return once the lane counter is 0.
+    fn uncount(self: *Core, lane: types.TaskLane) void {
+        _ = self.counters.submitted.fetchSub(1, .monotonic);
+        self.decrementQueued(lane);
+    }
+
+    const Counted = struct {
+        /// The lane's queue depth with this task.
+        depth: u64 = 0,
+        /// Pool-wide submits before this one, for `wake_coalesce_batch`.
+        prev_submitted: u64 = 0,
+    };
+
+    const Pushed = struct { handle: types.TaskHandle, counted: Counted };
 
     /// Register the CALLING thread as a dedicated submitter and return its
     /// slot index.
@@ -1138,12 +1274,10 @@ const Core = struct {
 
         const bit: u64 = @as(u64, 1) << @as(u6, @intCast(idx));
 
-        // F-005: atomic claim of release-responsibility. CAS the bit from
-        // 0 (in-use) to 1 (free) in one step so that at most one concurrent
-        // releaseSubmitter wins and performs the drain. A naive load-then-
-        // act would let two simultaneous release calls both see bit=0 and
-        // both drain submitter_queues[idx] concurrently — a data race
-        // against the queue's SPMC contract.
+        // F-005: a release of a slot that is already free does nothing. Two
+        // releases of the same registration at once are harmless too: both
+        // may drain (both queues allow many consumers), and one of the CASes
+        // below frees the slot.
         //
         // Residual caller-contract constraint: this CAS does NOT close the
         // pathological release(A) → register(A) → release(A) sequence,
@@ -1153,7 +1287,7 @@ const Core = struct {
         // is an API-breaking change out of scope for F-005. Callers MUST
         // ensure a given idx is released at most once per registration.
 
-        // Drain desc_cache BEFORE the free_mask CAS publishes the slot as free.
+        // Drain desc_cache BEFORE the free_mask CAS below publishes the slot as free.
         // DescCache is SPSC — if we drained after the CAS, a concurrent
         // registerSubmitter could claim this slot and start using desc_caches[idx]
         // before our drain completes, racing on `head`. TLS guard ensures only the
@@ -1197,14 +1331,7 @@ const Core = struct {
             }
         }
 
-        while (true) {
-            const current = self.submitter_free_mask.load(.acquire);
-            if ((current & bit) != 0) return; // already free — idempotent bail
-            if (self.submitter_free_mask.cmpxchgWeak(current, current | bit, .acq_rel, .acquire) == null) {
-                break; // we won the release
-            }
-            std.atomic.spinLoopHint();
-        }
+        if ((self.submitter_free_mask.load(.acquire) & bit) != 0) return; // already free
 
         // Drain: push each pending entry to the inject queue with escalating
         // backoff (spin -> yield -> sleep). If the inject queue stays full
@@ -1219,7 +1346,7 @@ const Core = struct {
         // (exactly one wins), updates the cancelled counter, signals any
         // wait_group/waiters, and releases the descriptor.
         const max_push_retries: u32 = 1 << 14;
-        while (self.submitter_queues[idx].stealOne()) |entry| {
+        while (self.submitter_queues[idx].drainOne()) |entry| {
             var retries: u32 = 0;
             var pushed = false;
             while (retries < max_push_retries) : (retries += 1) {
@@ -1240,8 +1367,20 @@ const Core = struct {
             }
         }
 
+        // Free the slot last. Its next owner may register right after that,
+        // and sets the `submitter_nonempty` bit before it submits; cleared
+        // later, the bit would hide that owner's tasks from the workers for
+        // good (ENG-8294).
         _ = self.submitter_nonempty.fetchAnd(~bit, .release);
-        // Note: free_mask bit was already set by the CAS above.
+        while (true) {
+            const current = self.submitter_free_mask.load(.acquire);
+            if ((current & bit) != 0) return; // already free — idempotent bail
+            if (self.submitter_free_mask.cmpxchgWeak(current, current | bit, .acq_rel, .acquire) == null) {
+                break; // we won the release
+            }
+            std.atomic.spinLoopHint();
+        }
+        testStep(.slot_freed);
     }
 
     /// Engine implementation of `ThreadPool.wait`; see wrapper docs for the public contract.
@@ -1300,26 +1439,23 @@ const Core = struct {
     }
 
     /// Engine implementation of `ThreadPool.shutdown`; see wrapper docs for the public contract.
-    /// Swaps pool state to `.shutdown_requested`, optionally cancels queued tasks, then waits
-    /// for all workers to drain before joining them.
+    /// Moves the pool out of `.running`, optionally cancels queued tasks, then waits for all
+    /// workers to drain before joining them. Every call does this, also one that comes during
+    /// or after another: each has its own limit, and only the first to get there joins.
     pub fn shutdown(self: *Core, mode: types.ShutdownMode, timeout_ns: ?u64) ShutdownError!void {
-        const old_state = self.state.swap(.shutdown_requested, .acq_rel);
-        if (old_state != .running) {
-            // Another shutdown is already in progress or completed.
-            // Ensure all threads are joined before returning.
-            self.joinAllWorkers();
-            return;
-        }
+        const deadline = if (timeout_ns) |ns| nowNs() +| ns else 0;
+        // SC, before the counter loads below; see `countBeforePush`. If it
+        // fails, an earlier shutdown changed the state.
+        _ = self.state.cmpxchgStrong(.running, .shutdown_requested, .seq_cst, .seq_cst);
 
         if (mode == .cancel_pending) {
             self.cancelQueuedTasks();
         }
 
-        const deadline = if (timeout_ns) |ns| nowNs() + ns else 0;
         while (true) {
-            const queued = self.totalQueuedTasks();
+            const queued = self.hasQueuedOrPushing();
             const active = self.counters.active_tasks.load(.acquire);
-            if (queued == 0 and active == 0) break;
+            if (!queued and active == 0) break;
             if (deadline != 0 and nowNs() >= deadline) return error.Timeout;
 
             // Wait on the default-lane backpressure condvar, which
@@ -1329,9 +1465,37 @@ const Core = struct {
             self.waitForCapacity(deadline, .default);
         }
 
-        self.joinAllWorkers();
+        try self.joinOnce(deadline);
     }
 
+    /// Joins the pool's threads, or waits until the caller that does so is
+    /// done, but not past `deadline` (absolute; 0 = no limit).
+    fn joinOnce(self: *Core, deadline: u64) error{Timeout}!void {
+        {
+            self.sync.join_mutex.lock();
+            defer self.sync.join_mutex.unlock();
+            while (self.sync.join_state == .joining) {
+                if (deadline == 0) {
+                    self.sync.join_cond.wait(&self.sync.join_mutex);
+                    continue;
+                }
+                const now = nowNs();
+                if (now >= deadline) return error.Timeout;
+                self.sync.join_cond.timedWait(&self.sync.join_mutex, deadline - now) catch {};
+            }
+            if (self.sync.join_state == .joined) return;
+            self.sync.join_state = .joining;
+        }
+        testStep(.before_join);
+        self.joinAllWorkers();
+
+        self.sync.join_mutex.lock();
+        defer self.sync.join_mutex.unlock();
+        self.sync.join_state = .joined;
+        self.sync.join_cond.broadcast();
+    }
+
+    /// Only for `joinOnce`.
     fn joinAllWorkers(self: *Core) void {
         // Signal all workers to exit
         self.state.store(.stopping, .release);
@@ -1547,7 +1711,7 @@ const Core = struct {
             .completed = aggregate_completed,
             .cancelled = cancelled_snap,
             .active_tasks = active_snap,
-            .queue_depth_current = self.totalQueuedTasks(),
+            .queue_depth_current = queueDepth(self.totalQueuedTasks()),
             .queue_depth_peak = self.counters.queue_depth_peak.load(.acquire),
             .steals = aggregate_steals,
             .steal_failures = aggregate_steal_failures,
@@ -1583,8 +1747,10 @@ const Core = struct {
     /// Engine implementation of `ThreadPool.purgeWorkerCaches`; see wrapper docs for the public contract.
     /// Returns `error.PoolBusy` unless both `active_tasks` and `queued_tasks` are zero.
     pub fn purgeWorkerCaches(self: *Core) !void {
-        if (self.counters.active_tasks.load(.acquire) != 0) return error.PoolBusy;
+        // Queued first: `runTask` raises `active_tasks` before it lowers the
+        // queue counters, so this order misses no task that just starts.
         if (self.totalQueuedTasks() != 0) return error.PoolBusy;
+        if (self.counters.active_tasks.load(.acquire) != 0) return error.PoolBusy;
         for (self.workers) |*worker| {
             worker.scratch.purge();
         }
@@ -1613,13 +1779,9 @@ const Core = struct {
     }
 
     fn enqueueTask(self: *Core, task_fn: TaskFn, ctx: *anyopaque, options: types.SubmitOptions) EnqueueError!types.TaskHandle {
-        const handle = try self.enqueuePush(task_fn, ctx, options);
-
-        // Always update counters so the SC park handshake sees queued work.
-        const prev_submitted = self.counters.submitted.fetchAdd(1, .monotonic);
-        const lane_counter = self.queuedTasksCounter(options.lane);
-        const queue_depth = lane_counter.fetchAdd(1, .seq_cst) +% 1;
-        updatePeak(&self.counters.queue_depth_peak, queue_depth);
+        // Counts the task as queued, so the SC park handshake sees it.
+        const pushed = try self.enqueuePush(task_fn, ctx, options, .by_push);
+        const prev_submitted = pushed.counted.prev_submitted;
 
         // Coalesce wake scans: the worker scan + futex signal runs every
         // `wake_coalesce_batch` submits, and in between only when a worker
@@ -1633,7 +1795,9 @@ const Core = struct {
         // instead of every submit paying a futex wake.
         //
         // Lost-wakeup proof (all SC): this submit does lane counter
-        // fetchAdd, then `parked_workers` load, then `waking_workers` load.
+        // fetchAdd (`countBeforePush`), then the push, then `parked_workers`
+        // load, then `waking_workers` load. A worker that sees the count but
+        // not yet the task does not sleep and looks again.
         // `idle` does `is_parked.store(1)`, `parked_workers.fetchAdd`, then
         // lane counter loads. Either the parked load misses the worker, so
         // the worker's counter load sees this task and it does not sleep;
@@ -1650,13 +1814,20 @@ const Core = struct {
             _ = self.scanAndWake(options.lane);
         }
 
-        return handle;
+        return pushed.handle;
     }
 
-    /// Per-task push path without the submitter-side notify atomics.
-    /// Callers are responsible for calling `notifySubmits(n, lane)` with the
-    /// number of successful pushes (single `notifySubmits(1, lane)` for plain
-    /// `submit`, batched `notifySubmits(count, lane)` for `submitBatch`).
+    /// Who counts a pushed task in its lane's `queued_tasks*`.
+    const Counting = enum {
+        /// `enqueuePush` itself, right before the push (`countBeforePush`).
+        by_push,
+        /// `submitBatch`, for many tasks at once, in `notifySubmits`.
+        by_batch,
+    };
+
+    /// Per-task push path without the submitter-side notify atomics. The
+    /// caller wakes workers for successful pushes: `enqueueTask` itself for
+    /// `submit`, `notifySubmits(count, lane)` for `submitBatch`.
     ///
     /// Lane routing rules (Slice L1):
     /// - `.lane = .blocking` with `!allow_blocking_lane` → `error.BlockingLaneDisabled`
@@ -1667,7 +1838,7 @@ const Core = struct {
     /// - `.lane = .default` with TLS submitter being a blocking worker → skips
     ///   LIFO/local path (a blocking worker's caches must not hold default-lane work);
     ///   goes straight to the default inject queue.
-    fn enqueuePush(self: *Core, task_fn: TaskFn, ctx: *anyopaque, options: types.SubmitOptions) EnqueueError!types.TaskHandle {
+    fn enqueuePush(self: *Core, task_fn: TaskFn, ctx: *anyopaque, options: types.SubmitOptions, comptime counting: Counting) EnqueueError!Pushed {
         if (options.lane == .blocking and !self.config.allow_blocking_lane) {
             return error.BlockingLaneDisabled;
         }
@@ -1707,6 +1878,7 @@ const Core = struct {
         if (options.wait_group) |wait_group| {
             wait_group.add(1);
         }
+        errdefer if (options.wait_group) |wait_group| wait_group.done();
 
         const descriptor = &self.descriptors[descriptor_index];
         descriptor.task_fn = task_fn;
@@ -1721,6 +1893,9 @@ const Core = struct {
         // acquireDescriptor (which wrote generation), so .monotonic is safe.
         const entry = packEntry(descriptor_index, descriptor.generation.load(.monotonic));
         var queued = false;
+
+        const counted: Counted = if (counting == .by_push) try self.countBeforePush(options.lane) else .{};
+        testStep(.before_push);
 
         if (options.lane == .blocking) {
             // Blocking-lane submit: go directly to the blocking inject queue.
@@ -1788,11 +1963,13 @@ const Core = struct {
         }
 
         if (!queued) {
-            if (options.wait_group) |wait_group| wait_group.done();
+            if (counting == .by_push) self.uncount(options.lane);
             return error.QueueFull;
         }
+        testStep(.after_push);
+        if (counting == .by_push) updatePeak(&self.counters.queue_depth_peak, queueDepth(counted.depth));
 
-        return if (options.waitable)
+        const handle: types.TaskHandle = if (options.waitable)
             .{
                 .index = descriptor_index,
                 .generation = descriptor.generation.load(.monotonic),
@@ -1800,6 +1977,7 @@ const Core = struct {
             }
         else
             types.TaskHandle.invalid();
+        return .{ .handle = handle, .counted = counted };
     }
 
     /// Batched submitter-side notify: bumps `counters.submitted` and the
@@ -1832,9 +2010,8 @@ const Core = struct {
     fn notifySubmits(self: *Core, count: u64, lane: types.TaskLane) void {
         if (count == 0) return;
         _ = self.counters.submitted.fetchAdd(count, .monotonic);
-        const lane_counter = self.queuedTasksCounter(lane);
-        const queue_depth = lane_counter.fetchAdd(count, .seq_cst) +% count;
-        updatePeak(&self.counters.queue_depth_peak, queue_depth);
+        const queue_depth = self.addQueued(lane, count);
+        updatePeak(&self.counters.queue_depth_peak, queueDepth(queue_depth));
         if (self.counters.waking_workers.load(.seq_cst) == 0) _ = self.scanAndWake(lane);
     }
 
@@ -2026,6 +2203,7 @@ const Core = struct {
             }
 
             idle_since = 0;
+            self.workers[worker_index].empty_searches = 0;
             self.runTask(worker_index, maybe_entry.?);
         }
 
@@ -2049,6 +2227,7 @@ const Core = struct {
                 continue;
             }
 
+            self.workers[worker_index].empty_searches = 0;
             self.runTask(worker_index, maybe_entry.?);
         }
     }
@@ -2186,11 +2365,6 @@ const Core = struct {
     /// then steal from `lane`'s workers via the non-empty bitmap. Returns
     /// the task to run, or null if `lane` is empty.
     ///
-    /// Invariant: overflow from both pop paths goes back into `lane`'s
-    /// inject queue, never the other lane's. This keeps cross-lane steal
-    /// decisions lossless — a blocking worker rebalancing to the default
-    /// lane never contaminates `blocking_inject` with default tasks.
-    ///
     /// Only a worker draining its own lane takes a batch. A worker helping
     /// another lane (`rebalanceLane`) takes one task: a batch would land in
     /// its local queue, which `lane`'s workers never steal from
@@ -2220,25 +2394,8 @@ const Core = struct {
             const cap = if (own_lane) @min(self.config.inject_batch_size, buf.len) else 1;
             const n = lane_inject.popMany(buf[0..cap]);
             if (n > 0) {
-                const first = buf[0];
-                const was_empty = worker.owned_queue_len == 0;
-                var pushed_count: usize = 0;
-                var i: usize = 1;
-                while (i < n) : (i += 1) {
-                    if (!lq.tryPushBottom(buf[i])) {
-                        while (i < n) : (i += 1) {
-                            _ = lane_inject.tryPush(buf[i]);
-                        }
-                        break;
-                    }
-                    pushed_count += 1;
-                }
-                if (pushed_count > 0) {
-                    worker.owned_queue_len += pushed_count;
-                    if (was_empty) self.markWorkerNonEmpty(worker_index);
-                }
-                updatePeakU32(&worker.local_queue_peak, @intCast(worker.owned_queue_len));
-                return first;
+                self.keepRest(worker, worker_index, lq, buf[1..n]);
+                return buf[0];
             }
         }
 
@@ -2251,22 +2408,8 @@ const Core = struct {
                 const budget = if (own_lane) @min(self.config.steal_batch_size, stolen.len) else 1;
                 const n = self.submitter_queues[sub_idx].steal(stolen[0..budget]);
                 if (n > 0) {
-                    const first = stolen[0];
-                    const was_empty = worker.owned_queue_len == 0;
-                    var pushed_count: usize = 0;
-                    for (stolen[1..n]) |entry| {
-                        if (!lq.tryPushBottom(entry)) {
-                            _ = lane_inject.tryPush(entry);
-                        } else {
-                            pushed_count += 1;
-                        }
-                    }
-                    if (pushed_count > 0) {
-                        worker.owned_queue_len += pushed_count;
-                        if (was_empty) self.markWorkerNonEmpty(worker_index);
-                    }
-                    updatePeakU32(&worker.local_queue_peak, @intCast(worker.owned_queue_len));
-                    return first;
+                    self.keepRest(worker, worker_index, lq, stolen[1..n]);
+                    return stolen[0];
                 }
             }
         }
@@ -2281,27 +2424,31 @@ const Core = struct {
             const budget = if (own_lane) @min(self.config.steal_batch_size, stolen.len) else 1;
             const n = self.local_queues[victim_index].steal(stolen[0..budget]);
             if (n > 0) {
-                const first = stolen[0];
-                const was_empty = worker.owned_queue_len == 0;
-                var pushed_count: usize = 0;
-                for (stolen[1..n]) |entry| {
-                    if (!lq.tryPushBottom(entry)) {
-                        _ = lane_inject.tryPush(entry);
-                    } else {
-                        pushed_count += 1;
-                    }
-                }
-                if (pushed_count > 0) {
-                    worker.owned_queue_len += pushed_count;
-                    if (was_empty) self.markWorkerNonEmpty(worker_index);
-                }
+                self.keepRest(worker, worker_index, lq, stolen[1..n]);
                 _ = worker.steals.fetchAdd(n, .monotonic);
-                updatePeakU32(&worker.local_queue_peak, @intCast(worker.owned_queue_len));
-                return first;
+                return stolen[0];
             }
         }
 
         return null;
+    }
+
+    /// Put the tasks of a batch that `worker` does not run at once into its
+    /// local queue. They always fit: a worker takes a batch only after its
+    /// local queue was empty, only the owner adds to that queue, and
+    /// `Config.normalized` limits the batch sizes to its capacity plus the
+    /// task that runs at once. Nothing may go back to the inject queue, which
+    /// submitters can have filled meanwhile: the task would be lost, still
+    /// counted as queued (ENG-8279).
+    inline fn keepRest(self: *Core, worker: *Worker, worker_index: usize, lq: *LocalQueue, rest: []const QueueEntry) void {
+        for (rest) |entry| {
+            if (!lq.tryPushBottom(entry)) @panic("thread-pool: a batch exceeds the local queue");
+        }
+        if (rest.len > 0) {
+            if (worker.owned_queue_len == 0) self.markWorkerNonEmpty(worker_index);
+            worker.owned_queue_len += rest.len;
+        }
+        updatePeakU32(&worker.local_queue_peak, @intCast(worker.owned_queue_len));
     }
 
     /// Returns the inject queue this worker should drain based on its lane.
@@ -2376,7 +2523,14 @@ const Core = struct {
         if (descriptor.state.cmpxchgStrong(.queued, .running, .acq_rel, .acquire)) |_| {
             return;
         }
+        // Active before it leaves the queue counters: in between it would be
+        // in neither, and `shutdown` would take the pool for empty and join
+        // this worker for as long as the task runs, past its timeout
+        // (ENG-8279). Readers load the queue counters first; the release in
+        // `decrementQueued` then shows them this increment.
+        _ = self.counters.active_tasks.fetchAdd(1, .monotonic);
         self.decrementQueued(descriptor.options.lane);
+        testStep(.after_claim);
         // Pass the wake on before a possibly long task runs, after this
         // task left the counters so they show only the work still queued.
         if (worker.waking) self.finishWaking(worker);
@@ -2398,7 +2552,7 @@ const Core = struct {
     /// CAS. Records:
     ///   1. claim sentinel (debug-safety double-dequeue detector)
     ///   2. `descriptor.start_ns` (and observability: wait histogram, watchdog)
-    ///   3. worker.started++, counters.active_tasks++
+    ///   3. worker.started++ (`runTask` raised counters.active_tasks)
     ///   4. idle_ns accumulator, if timestamp_mode == .full
     ///
     /// Returns the monotonic `start_ns` used by `finalizeTask`.
@@ -2443,7 +2597,6 @@ const Core = struct {
         }
 
         _ = worker.started.fetchAdd(1, .monotonic);
-        _ = self.counters.active_tasks.fetchAdd(1, .monotonic);
 
         if (timestamps_enabled) {
             const idle_started_ns = worker.last_idle_started_ns.load(.acquire);
@@ -2564,7 +2717,7 @@ const Core = struct {
         }
 
         if (wait_group) |wg| {
-            wg.done();
+            if (cancelled) wg.doneCancelled() else wg.done();
         }
 
         if (waitable) {
@@ -2575,6 +2728,12 @@ const Core = struct {
             self.releaseDescriptor(descriptor_index);
         }
     }
+
+    /// Searches in a row before a worker that sees a counted task waits.
+    const searches_before_wait: u32 = 64;
+    /// The first such wait, doubled up to `max_wait_doublings` times (800 us).
+    const first_wait_ns: u64 = 50 * std.time.ns_per_us;
+    const max_wait_doublings: u32 = 4;
 
     fn idle(self: *Core, worker_index: usize) void {
         var worker = &self.workers[worker_index];
@@ -2614,11 +2773,10 @@ const Core = struct {
 
         if (self.state.load(.acquire) != .running) return;
 
-        _ = worker.parks.fetchAdd(1, .monotonic);
-
         worker.park_mutex.lock();
         // SC total-order handshake:
-        //   submitter:  push → queued_tasks.fetchAdd(.seq_cst) → is_parked.load(.seq_cst)
+        //   submitter:  queued_tasks.fetchAdd(.seq_cst) → is_parked.load(.seq_cst),
+        //               with the push before the load
         //   worker:     is_parked.store(.seq_cst) → queued_tasks.load(.seq_cst) → wait
         // Both cross-variable pairs are SC, so either the submitter observes
         // is_parked == 1 (and signals us) OR our queued_tasks load sees the
@@ -2642,20 +2800,36 @@ const Core = struct {
             self.queuedTasksCounter(other).load(.seq_cst) != 0
         else
             false;
-        if (lane_counter.load(.seq_cst) != 0 or helped_pending or self.state.load(.acquire) != .running) {
+        const pending = lane_counter.load(.seq_cst) != 0 or helped_pending;
+        // A task is counted before it is pushed (`countBeforePush`), normally
+        // for a few instructions. If the submitting thread loses its CPU in
+        // between, or the task is out of this worker's reach, searching on
+        // burns a core for as long as that lasts. After `searches_before_wait`
+        // searches in vain the worker waits here, parked as usual, so the
+        // submit that pushes the task finds and wakes it (`wakeNeeded`). The
+        // wait is short, since a task that is already counted and pushed
+        // wakes nobody.
+        const search = pending and worker.empty_searches < searches_before_wait;
+        if (search or self.state.load(.acquire) != .running) {
             worker.is_parked.store(0, .release);
             _ = self.counters.parked_workers.fetchSub(1, .seq_cst);
             worker.park_mutex.unlock();
-            _ = worker.wakeups.fetchAdd(1, .monotonic);
+            if (search) worker.empty_searches += 1;
             return;
         }
+        const wait_ns = if (pending) blk: {
+            const doublings = worker.empty_searches - searches_before_wait;
+            if (doublings < max_wait_doublings) worker.empty_searches += 1;
+            break :blk @min(self.config.idle_park_after_ns, first_wait_ns << @intCast(doublings));
+        } else self.config.idle_park_after_ns;
+        _ = worker.parks.fetchAdd(1, .monotonic);
         // OBSERVABILITY-PIVOT / R-03: capture `parked_at_ns` before the
         // timedWait so we can measure wake latency on return. We only
         // observe when timestamps are enabled to preserve the
         // zero-overhead path under `-Dtimestamp-mode=disabled`.
         const timestamps_enabled_idle = timestampsEnabled(self);
         const parked_at_ns: u64 = if (timestamps_enabled_idle) nowNs() else 0;
-        worker.park_cond.timedWait(&worker.park_mutex, self.config.idle_park_after_ns) catch {};
+        worker.park_cond.timedWait(&worker.park_mutex, wait_ns) catch {};
         // A claim stands even if the timeout won the race with the signal:
         // the waker counted this worker as waking either way.
         if (worker.wake_claimed) {
@@ -2669,14 +2843,14 @@ const Core = struct {
 
         if (timestamps_enabled_idle) {
             // Only observe wake latency when timedWait returned before the
-            // idle-park timeout fired (i.e. a submitter signaled us). A
+            // timeout fired (i.e. a submitter signaled us). A
             // return triggered by the timeout means "no work arrived" —
             // that latency is bounded by the config, not scheduling, and
             // would skew the tail of the histogram if included.
             const now = nowNs();
             if (now > parked_at_ns) {
                 const delta_ns = now - parked_at_ns;
-                if (delta_ns < self.config.idle_park_after_ns) {
+                if (delta_ns < wait_ns) {
                     worker.wake_histogram.observe(delta_ns);
                 }
             }
@@ -2691,9 +2865,11 @@ const Core = struct {
     }
 
     fn shouldExit(self: *Core) bool {
-        const state = self.state.load(.acquire);
-        if (state == .running) return false;
-        return self.totalQueuedTasks() == 0 and self.counters.active_tasks.load(.acquire) == 0;
+        // SC like the counters: with acquire the proof at `countBeforePush`
+        // has a gap, since the memory model then does not order this
+        // worker's counter loads after the swap in the SC order.
+        if (self.state.load(.seq_cst) == .running) return false;
+        return !self.hasQueuedOrPushing() and self.counters.active_tasks.load(.acquire) == 0;
     }
 
     fn cancelQueuedTasks(self: *Core) void {
@@ -2719,9 +2895,11 @@ const Core = struct {
                     self.cancelDescriptor(cached);
                 }
             }
-            for (self.local_queues) |*lq| {
-                while (lq.stealOne()) |entry| {
-                    self.cancelDescriptor(entry);
+            for ([_][]LocalQueue{ self.local_queues, self.submitter_queues }) |queues| {
+                for (queues) |*queue| {
+                    while (queue.drainOne()) |entry| {
+                        self.cancelDescriptor(entry);
+                    }
                 }
             }
         }
@@ -2748,7 +2926,7 @@ const Core = struct {
             descriptor.claimed_by.store(-1, .release);
         }
         _ = self.counters.cancelled.fetchAdd(1, .monotonic);
-        if (descriptor.options.wait_group) |wait_group| wait_group.done();
+        if (descriptor.options.wait_group) |wait_group| wait_group.doneCancelled();
         // Only broadcast for waitable tasks (matches runTask pattern)
         if (descriptor.options.waitable) {
             self.sync.completion_mutex.lock();
@@ -3036,6 +3214,18 @@ const Core = struct {
         self.allocator.free(self.workers);
     }
 
+    /// Both have the test step inside, so that nothing gets in between
+    /// unnoticed: a state check there would come too early (ENG-8279).
+    inline fn addQueued(self: *Core, lane: types.TaskLane, count: u64) u64 {
+        testStep(.before_count);
+        return self.queuedTasksCounter(lane).fetchAdd(count, .seq_cst) +% count;
+    }
+
+    inline fn announceBatch(self: *Core) void {
+        testStep(.before_batch);
+        _ = self.counters.batches_in_progress.fetchAdd(1, .seq_cst);
+    }
+
     fn decrementQueued(self: *Core, lane: types.TaskLane) void {
         const counter = self.queuedTasksCounter(lane);
         _ = counter.fetchSub(1, .release);
@@ -3053,12 +3243,25 @@ const Core = struct {
         };
     }
 
+    /// Whether a task is queued, or a `submitBatch` may still push or count
+    /// one. For `shutdown` and `shouldExit`, after the state left `.running`.
+    /// The batches are read first: once none is in progress no other can
+    /// push, and `queued_tasks*` counts all their tasks.
+    fn hasQueuedOrPushing(self: *const Core) bool {
+        const pushing = self.counters.batches_in_progress.load(.seq_cst) != 0;
+        testStep(.between_queue_reads);
+        return pushing or self.totalQueuedTasks() != 0;
+    }
+
     /// Sum of queued tasks across both lanes — for shutdown drain, stats
     /// snapshots, and deinit timeout diagnostics. Not used by the park
-    /// handshake (which is per-lane for the reason above).
+    /// handshake (which is per-lane for the reason above). SC loads: the
+    /// other half of the handshake in `countBeforePush`. Wrapping add: a
+    /// worker can claim a task of a batch before the batch counts it, which
+    /// leaves that lane's counter below zero for a moment.
     inline fn totalQueuedTasks(self: *const Core) u64 {
-        return self.counters.queued_tasks.load(.acquire) +
-            self.counters.queued_tasks_blocking.load(.acquire);
+        return self.counters.queued_tasks.load(.seq_cst) +%
+            self.counters.queued_tasks_blocking.load(.seq_cst);
     }
 
     /// Bitmask of workers serving `lane`. Bits [0..blocking_workers) are
@@ -3101,7 +3304,9 @@ pub const ThreadPool = struct {
 
     /// Shut down the pool and release all resources.
     /// Drains remaining tasks up to `Config.deinit_timeout_ns` (default 30s),
-    /// then force-joins worker threads. After this call the pool is unusable.
+    /// then logs a warning and waits for the running tasks without a limit,
+    /// also if an earlier `shutdown` timed out. After this call the pool is
+    /// unusable.
     pub fn deinit(self: *ThreadPool) void {
         const allocator = self.core.allocator;
         self.core.deinit();
@@ -3188,7 +3393,9 @@ pub const ThreadPool = struct {
         self.core.releaseSubmitter(idx);
     }
 
-    /// Block until a waitable task completes or is cancelled.
+    /// Block until a waitable task completes or is cancelled. The two look
+    /// the same to the caller: a task cancelled before it started wrote no
+    /// result. Submit with a `wait_group` as well to tell them apart.
     /// The task descriptor is released upon return. Passing an invalid
     /// or non-waitable handle returns `error.InvalidHandle`.
     pub fn wait(self: *ThreadPool, handle: types.TaskHandle) WaitError!void {
@@ -3197,7 +3404,15 @@ pub const ThreadPool = struct {
 
     /// Return a new `WaitGroup` for coordinating completion of a batch
     /// of tasks. Pass `&wg` via `SubmitOptions.wait_group`, then call
-    /// `wg.wait()` to block until all tasks in the group finish.
+    /// `wg.wait()` to block until all tasks in the group ran or were
+    /// cancelled (`wg.cancelledCount()` tells the two apart).
+    ///
+    /// The pool must be running: calling this during or after `shutdown` is
+    /// a caller bug and fails an assertion (a panic in Debug and
+    /// ReleaseSafe, undefined behaviour in ReleaseFast and ReleaseSmall). A
+    /// library handed a pool that its user may shut down should declare
+    /// `var wg: WaitGroup = .{};` instead, which is equivalent and has no
+    /// such condition, and handle `error.ShutdownInProgress` from the submit.
     pub fn waitGroup(self: *ThreadPool) types.WaitGroup {
         return self.core.waitGroup();
     }
@@ -3205,8 +3420,19 @@ pub const ThreadPool = struct {
     /// Initiate graceful or immediate shutdown.
     /// `.drain` waits for all queued and active tasks to complete.
     /// `.cancel_pending` cancels queued tasks, then waits for active ones.
+    /// Cancelled tasks never run, yet `WaitGroup.wait` and `wait` return for
+    /// them as for completed ones; see `WaitGroup.cancelledCount`.
     /// Pass a `timeout_ns` to bound the wait; returns `error.Timeout`
-    /// if the deadline elapses with tasks still in flight.
+    /// if the deadline elapses with tasks still in flight. The pool then
+    /// goes on shutting down: submits stay refused, and the workers go on
+    /// with what is queued.
+    ///
+    /// May be called again, after a timeout or from several threads at
+    /// once. Every call waits with its own `timeout_ns` and returns without
+    /// an error only when the threads of the pool have ended. A
+    /// `.cancel_pending` call cancels what is queued at that time, whatever
+    /// the mode of the other calls; a `.drain` call takes no cancellation
+    /// back. No call may overlap `deinit`.
     pub fn shutdown(self: *ThreadPool, mode: types.ShutdownMode, timeout_ns: ?u64) ShutdownError!void {
         return self.core.shutdown(mode, timeout_ns);
     }
@@ -3229,6 +3455,16 @@ pub const ThreadPool = struct {
     }
 
     // Test-only accessors
+    pub const StepHookForTesting = StepHook;
+
+    /// Test-only: run `hook` at every `Step` the calling thread passes, or
+    /// clear it with null. Compiles only in test builds. Not part of the
+    /// public contract.
+    pub fn setStepHookForTesting(_: *ThreadPool, hook: ?StepHookForTesting) void {
+        if (!builtin.is_test) @compileError("setStepHookForTesting is for test builds only");
+        step_hook = hook;
+    }
+
     /// Test-only accessor. Not part of the public contract.
     pub fn acquireDescriptorBatchForTesting(self: *ThreadPool, out: []u32) usize {
         return self.core.acquireDescriptorBatch(out);
@@ -3265,6 +3501,12 @@ fn nowNs() u64 {
 }
 
 const updatePeak = Accounting.updatePeak;
+
+/// A lane's queue depth, or the sum of both, for the statistics. Below zero
+/// for a moment while tasks of a batch run before the batch counts them.
+fn queueDepth(counted: u64) u64 {
+    return if (@as(i64, @bitCast(counted)) < 0) 0 else counted;
+}
 
 fn updatePeakU32(counter: *std.atomic.Value(u32), value: u32) void {
     var current = counter.load(.monotonic);
